@@ -1,4 +1,4 @@
-# MeshHost subagent-mesh preset for `mcpd serve`.
+# MeshHost subagent-mesh preset for `flr serve`.
 #
 # This is MeshHost's admitted remote surface as a declarative registration: the
 # five subagent tools routed to `meshhost subagents execute --stdin-json` over
@@ -8,11 +8,11 @@
 #
 # Run it beside a MeshHost data root:
 #
-#   MESH_HOME=<meshhost data root> MCPD_HOME=<any state root> \
-#       mcpd service start --config presets/subagents.toml
+#   MESH_HOME=<meshhost data root> FLR_HOME=<any state root> \
+#       flr service start --config presets/subagents.toml
 #
-# Point an admitted caller at it with `mcpd connector --caller <provider>`
-# bound to the same MCPD_HOME. MESH_HOME must also be visible to the
+# Point an admitted caller at it with `flr connector --caller <provider>`
+# bound to the same FLR_HOME. MESH_HOME must also be visible to the
 # backend so `meshhost rpc stdio` resolves its own home — child sessions
 # inherit the real environment, per the environment-fidelity rule.
 #
