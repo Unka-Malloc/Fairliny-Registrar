@@ -1,4 +1,7 @@
 use super::{McpMessage, McpRequestId, decode_stdio_line, encode_stdio_line};
+use crate::search::{
+    DEFAULT_SEARCH_LIMIT, MAX_SEARCH_LIMIT, MAX_SEARCH_QUERY_BYTES, ToolSearchIndex,
+};
 use anyhow::{Result, anyhow};
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
@@ -85,6 +88,10 @@ pub struct McpToolCallContext<'a, C> {
 pub trait McpApplication: Send + Sync {
     type CallerContext: Send + Sync;
 
+    /// The union catalog served by `tools/list`. The engine builds its
+    /// local `tools/search` BM25 index from this one snapshot, matching
+    /// MCP's `listChanged: false` promise: a catalog this application
+    /// serves must not change underneath a live engine.
     fn tool_catalog(&self) -> Vec<Value>;
     /// Whether the union catalog routes `name` — the membership check
     /// `tools/call` needs before validation. The default walks the served
@@ -163,6 +170,9 @@ impl McpSessionState {
 pub struct McpServerEngine<A> {
     definition: McpServerDefinition,
     application: A,
+    /// The catalog snapshot `tools/list` serves and `tools/search` indexes.
+    catalog: Vec<Value>,
+    search: ToolSearchIndex,
 }
 
 impl<A> McpServerEngine<A>
@@ -186,9 +196,13 @@ where
         {
             return Err(anyhow!("mcp_server_definition_invalid"));
         }
+        let catalog = application.tool_catalog();
+        let search = ToolSearchIndex::build(&catalog);
         Ok(Self {
             definition,
             application,
+            catalog,
+            search,
         })
     }
 
@@ -244,13 +258,14 @@ where
             }
             "tools/list" if params.as_ref().is_none_or(list_tools_params) => {
                 let mut result = Map::new();
-                result.insert(
-                    "tools".to_owned(),
-                    Value::Array(self.application.tool_catalog()),
-                );
+                result.insert("tools".to_owned(), Value::Array(self.catalog.clone()));
                 McpMessage::success(id, result)
             }
             "tools/list" => rpc_error(Some(id), -32602, "Invalid params", None),
+            "tools/search" if !session.initialized() => {
+                rpc_error(Some(id), -32002, "Server not initialized", None)
+            }
+            "tools/search" => self.search_tools(id, params),
             "tools/call" if !session.initialized() => {
                 rpc_error(Some(id), -32002, "Server not initialized", None)
             }
@@ -295,6 +310,47 @@ where
                 "name": self.definition.server_name,
                 "version": self.definition.server_version,
             }
+        });
+        McpMessage::success(id, result.as_object().cloned().unwrap_or_default())
+    }
+
+    /// `tools/search` — a local BM25 lookup over the same catalog snapshot
+    /// `tools/list` serves. The result carries complete tool entries, so a
+    /// caller can call a match directly without ever listing the whole
+    /// catalog first. `matches` exposes the raw ranking for callers that
+    /// want to project or rerank on top of it.
+    fn search_tools(&self, id: McpRequestId, params: Option<Map<String, Value>>) -> McpMessage {
+        let Some(params) = params.filter(search_tools_params) else {
+            return rpc_error(Some(id), -32602, "Invalid params", None);
+        };
+        let query = params
+            .get("query")
+            .and_then(Value::as_str)
+            .expect("validated query");
+        let limit = params
+            .get("limit")
+            .and_then(Value::as_u64)
+            .unwrap_or(DEFAULT_SEARCH_LIMIT as u64) as usize;
+        let found = self.search.search(query, limit);
+        let tools = found
+            .matches
+            .iter()
+            .filter_map(|hit| self.catalog.get(hit.index).cloned())
+            .collect::<Vec<_>>();
+        let matches = found
+            .matches
+            .iter()
+            .filter_map(|hit| {
+                let name = self.catalog.get(hit.index)?.get("name")?.as_str()?;
+                Some(json!({"name": name, "score": rounded_score(hit.score)}))
+            })
+            .collect::<Vec<_>>();
+        let result = json!({
+            "query": query,
+            "limit": limit,
+            "total": found.total,
+            "tools": tools,
+            "matches": matches,
         });
         McpMessage::success(id, result.as_object().cloned().unwrap_or_default())
     }
@@ -380,6 +436,32 @@ fn list_tools_params(params: &Map<String, Value>) -> bool {
             .get("cursor")
             .is_none_or(|cursor| cursor.is_null() || cursor.is_string())
         && valid_metadata(params)
+}
+
+/// `tools/search` takes a required non-blank intent, an optional bounded
+/// integer `limit`, and only the standard `_meta` envelope. A query over the
+/// byte bound is refused rather than silently truncated: the caller asked
+/// something the index cannot faithfully answer.
+fn search_tools_params(params: &Map<String, Value>) -> bool {
+    params
+        .keys()
+        .all(|key| matches!(key.as_str(), "query" | "limit" | "_meta"))
+        && params
+            .get("query")
+            .and_then(Value::as_str)
+            .is_some_and(|query| !query.trim().is_empty() && query.len() <= MAX_SEARCH_QUERY_BYTES)
+        && params.get("limit").is_none_or(|limit| {
+            limit
+                .as_u64()
+                .is_some_and(|limit| (1..=MAX_SEARCH_LIMIT as u64).contains(&limit))
+        })
+        && valid_metadata(params)
+}
+
+/// Keep the published score compact and deterministic across serializers
+/// without pretending to more precision than the ranking uses.
+fn rounded_score(score: f64) -> f64 {
+    (score * 1_000_000.0).round() / 1_000_000.0
 }
 
 fn tool_result(value: Value, is_error: bool) -> Value {
