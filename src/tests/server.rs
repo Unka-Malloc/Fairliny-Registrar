@@ -185,3 +185,252 @@ fn standard_metadata_does_not_admit_unknown_or_malformed_params() {
         assert_eq!(response["error"]["code"], -32602);
     }
 }
+
+struct SearchApp;
+
+fn search_catalog() -> Vec<Value> {
+    vec![
+        serde_json::json!({
+            "name":"conversation_delete",
+            "description":"Delete a conversation and all of its messages",
+            "inputSchema":{"type":"object","additionalProperties":false,"properties":{},"required":[]}
+        }),
+        serde_json::json!({
+            "name":"conversation_list",
+            "description":"List every conversation in the workspace",
+            "inputSchema":{"type":"object","additionalProperties":false,"properties":{},"required":[]}
+        }),
+        serde_json::json!({
+            "name":"email_send",
+            "description":"Send an email message to a recipient",
+            "inputSchema":{"type":"object","additionalProperties":false,"properties":{},"required":[]}
+        }),
+        serde_json::json!({
+            "name":"file_read",
+            "description":"Read a local file from disk",
+            "inputSchema":{"type":"object","additionalProperties":false,"properties":{},"required":[]}
+        }),
+    ]
+}
+
+impl McpApplication for SearchApp {
+    type CallerContext = String;
+
+    fn tool_catalog(&self) -> Vec<Value> {
+        search_catalog()
+    }
+
+    fn validate_tool_arguments(&self, name: &str, arguments: &Map<String, Value>) -> bool {
+        arguments.is_empty()
+            && search_catalog()
+                .iter()
+                .any(|tool| tool.get("name").and_then(Value::as_str) == Some(name))
+    }
+
+    fn call_tool(
+        &self,
+        context: McpToolCallContext<'_, Self::CallerContext>,
+        name: &str,
+        _: &Map<String, Value>,
+    ) -> std::result::Result<Value, McpApplicationError> {
+        Ok(serde_json::json!({"tool": name, "caller": context.caller}))
+    }
+}
+
+fn search_engine() -> McpServerEngine<SearchApp> {
+    McpServerEngine::new(
+        McpServerDefinition {
+            protocol_revision: "2025-06-18",
+            compatible_protocol_revisions: &[],
+            server_name: "search-fixture",
+            server_version: "1.0.0",
+            max_message_bytes: MAX_MCP_FRAME_BYTES,
+        },
+        SearchApp,
+    )
+    .unwrap()
+}
+
+fn initialize_search_session(
+    engine: &McpServerEngine<SearchApp>,
+    session: &McpSessionState,
+) -> String {
+    let caller = "caller:search".to_owned();
+    let initialized = engine
+        .handle(
+            session,
+            &caller,
+            McpMessage::request(
+                1_i64,
+                "initialize",
+                Some(object(serde_json::json!({
+                    "protocolVersion":"2025-06-18",
+                    "capabilities":{},
+                    "clientInfo":{"name":"search-fixture","version":"1"}
+                }))),
+            )
+            .unwrap(),
+        )
+        .unwrap()
+        .to_value();
+    assert_eq!(
+        initialized["result"]["serverInfo"]["name"],
+        "search-fixture"
+    );
+    caller
+}
+
+#[test]
+fn tools_search_returns_a_ranked_callable_subset_after_initialize() {
+    let engine = search_engine();
+    let session = McpSessionState::default();
+    let caller = "caller:search".to_owned();
+
+    // The endpoint is session-gated exactly like tools/list.
+    let before = engine
+        .handle(
+            &session,
+            &caller,
+            McpMessage::request(
+                1_i64,
+                "tools/search",
+                Some(object(serde_json::json!({"query":"delete a conversation"}))),
+            )
+            .unwrap(),
+        )
+        .unwrap()
+        .to_value();
+    assert_eq!(before["error"]["code"], -32002);
+
+    let caller = initialize_search_session(&engine, &session);
+    let found = engine
+        .handle(
+            &session,
+            &caller,
+            McpMessage::request(
+                2_i64,
+                "tools/search",
+                Some(object(serde_json::json!({
+                    "query":"delete a conversation",
+                    "limit":2
+                }))),
+            )
+            .unwrap(),
+        )
+        .unwrap()
+        .to_value();
+    assert_eq!(found["result"]["query"], "delete a conversation");
+    assert_eq!(found["result"]["limit"], 2);
+    assert_eq!(found["result"]["tools"][0]["name"], "conversation_delete");
+    assert_eq!(found["result"]["matches"][0]["name"], "conversation_delete");
+    assert!(found["result"]["matches"][0]["score"].as_f64().unwrap() > 0.0);
+    assert!(found["result"]["total"].as_u64().unwrap() >= 2);
+    let tools = found["result"]["tools"].as_array().unwrap();
+    assert!(tools.len() <= 2);
+    assert!(
+        tools.iter().all(|tool| tool["name"] != "email_send"),
+        "the unrelated tool must not enter the projected subset"
+    );
+
+    // The complete catalog is still served by tools/list.
+    let list = engine
+        .handle(
+            &session,
+            &caller,
+            McpMessage::request(3_i64, "tools/list", Some(Map::new())).unwrap(),
+        )
+        .unwrap()
+        .to_value();
+    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 4);
+
+    // A search result is a complete catalog entry: it is callable as-is.
+    let called = engine
+        .handle(
+            &session,
+            &caller,
+            McpMessage::request(
+                4_i64,
+                "tools/call",
+                Some(object(serde_json::json!({
+                    "name":"conversation_delete",
+                    "arguments":{}
+                }))),
+            )
+            .unwrap(),
+        )
+        .unwrap()
+        .to_value();
+    assert_eq!(
+        called["result"]["structuredContent"]["tool"],
+        "conversation_delete"
+    );
+}
+
+#[test]
+fn tools_search_rejects_malformed_params() {
+    let engine = search_engine();
+    let session = McpSessionState::default();
+    let caller = initialize_search_session(&engine, &session);
+    let over_long = "x".repeat(MAX_SEARCH_QUERY_BYTES + 1);
+    for (offset, params) in [
+        serde_json::json!({}),
+        serde_json::json!({"query":""}),
+        serde_json::json!({"query":"   "}),
+        serde_json::json!({"query":7}),
+        serde_json::json!({"query":"file","limit":0}),
+        serde_json::json!({"query":"file","limit":101}),
+        serde_json::json!({"query":"file","limit":1.5}),
+        serde_json::json!({"query":"file","unexpected":true}),
+        serde_json::json!({"query":"file","_meta":"no"}),
+        serde_json::json!({"query":over_long}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let response = engine
+            .handle(
+                &session,
+                &caller,
+                McpMessage::request(
+                    10_i64 + offset as i64,
+                    "tools/search",
+                    Some(object(params.clone())),
+                )
+                .unwrap(),
+            )
+            .unwrap()
+            .to_value();
+        assert_eq!(
+            response["error"]["code"], -32602,
+            "malformed tools/search params must be refused: {params}"
+        );
+    }
+
+    // A query with no indexed term is a valid empty answer, not an error.
+    let empty = engine
+        .handle(
+            &session,
+            &caller,
+            McpMessage::request(
+                30_i64,
+                "tools/search",
+                Some(object(serde_json::json!({"query":"zzzznotatool"}))),
+            )
+            .unwrap(),
+        )
+        .unwrap()
+        .to_value();
+    assert_eq!(empty["result"]["total"], 0);
+    assert!(empty["result"]["tools"].as_array().unwrap().is_empty());
+
+    // Unknown methods remain method-not-found, not a search fallthrough.
+    let unknown = engine
+        .handle(
+            &session,
+            &caller,
+            McpMessage::request(31_i64, "tools/unknown", Some(Map::new())).unwrap(),
+        )
+        .unwrap()
+        .to_value();
+    assert_eq!(unknown["error"]["code"], -32601);
+}

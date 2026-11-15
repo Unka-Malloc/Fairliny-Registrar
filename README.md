@@ -26,6 +26,15 @@ flr connector --caller <provider>                 # stdio bridge for a caller
 - **Union catalog** — `tools/list` returns every registration's tools in
   declaration order. `tools/call` routes to the owning registration and
   enforces that registration's caller allowlist.
+- **Tool search** — `tools/search` is a local extension over that same
+  catalog. It scores each tool's name, description and declared schema
+  prose with Okapi BM25, then returns the top-K complete catalog entries
+  for a natural-language intent (`{"query":"delete a conversation",
+  "limit":5}` → `{query, limit, total, tools, matches}`; default 10, max
+  100). A caller can project only the matching subset into its context
+  instead of listing the whole union first; `tools/list` remains the
+  complete catalog. The index is built once from the served catalog,
+  matching `listChanged: false`.
 - **Collision = startup error** — two registrations declaring the same tool
   name refuse the whole config before anything serves. Never first-come-wins.
 - **Backends** — `NativeBackend` pools child processes speaking a bounded
@@ -62,7 +71,8 @@ flr connector --caller <provider>                 # stdio bridge for a caller
 ```text
 src/wire.rs            JSON-RPC/MCP framing, stdio lines, HTTP bodies
 src/server.rs          the service-neutral engine: initialize, tools/list,
-                       tools/call, cancellation, bounded frames
+                       tools/search, tools/call, cancellation, bounded frames
+src/search.rs          local Okapi BM25 index over tool descriptions/schemas
 src/registry.rs        Registration/Registry/ToolSpec/CallerContext/Channel
 src/application.rs     Dispatcher = McpApplication over the Registry
 src/backend/           NativeBackend (pooled child) + InProcessBackend

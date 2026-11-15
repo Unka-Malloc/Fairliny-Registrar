@@ -1,6 +1,6 @@
 //! Fairliny-Registrar: the registration-based MCP service dispatcher.
 //!
-//! The crate is three layers over one engine:
+//! The crate is four layers over one engine:
 //!
 //! * `wire` + `server` — the service-neutral MCP engine: JSON-RPC framing,
 //!   initialization and protocol negotiation (2025-06-18 with 2025-11-25
@@ -12,6 +12,10 @@
 //!   backend, a caller allowlist and an optional control-channel reservation.
 //!   Tool-name collisions across registrations are a startup error. The
 //!   [`Dispatcher`] implements [`McpApplication`] over the registry.
+//! * `search` — the local BM25 catalog index behind the `tools/search`
+//!   extension: top-K natural-language retrieval over tool names,
+//!   descriptions and declared schema prose, so a caller need not place the
+//!   whole union catalog in its context first.
 //! * `transport` + `connector` + `lifecycle` + `private_state` — the
 //!   authenticated numeric-loopback HTTP service (exact-Host check, Origin
 //!   omission, per-caller ephemeral bearer tokens in owner-only discovery),
@@ -28,6 +32,7 @@ pub mod connector;
 pub mod lifecycle;
 pub mod private_state;
 pub mod registry;
+pub mod search;
 mod server;
 pub mod transport;
 #[cfg(any(windows, test))]
@@ -46,6 +51,10 @@ pub use application::{
 };
 pub use backend::{InProcessBackend, NativeBackend, NativeSpec, REQUEST_PLACEHOLDER};
 pub use registry::{CallerContext, ContextField, Registration, Registry, ToolSpec};
+pub use search::{
+    DEFAULT_SEARCH_LIMIT, MAX_SEARCH_LIMIT, MAX_SEARCH_QUERY_BYTES, SearchResults, ToolMatch,
+    ToolSearchIndex,
+};
 pub use server::*;
 pub use wire::*;
 

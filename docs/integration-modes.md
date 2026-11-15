@@ -170,6 +170,24 @@ more `[[service.tools]]`, keep each registration's `callers` honest, and
 mark `effect = true` on anything whose re-execution would double a real
 world effect.
 
+## Tool search (all modes)
+
+Every mode serves the same local `tools/search` extension over the served
+catalog, so a caller can start from natural language instead of listing the
+whole union first:
+
+```json
+{"jsonrpc":"2.0","id":2,"method":"tools/search",
+ "params":{"query":"delete a conversation","limit":5}}
+```
+
+The engine tokenizes tool names, descriptions and declared schema prose,
+scores them with Okapi BM25, and returns complete, callable catalog entries
+for the best `limit` matches (default 10, max 100), plus each score and the
+total number of matching tools. `tools/list` is unchanged and still serves
+the complete catalog; the index is built once from the catalog snapshot
+because the advertised capability is `listChanged: false`.
+
 ## Choosing
 
 | You are...                          | Mode |

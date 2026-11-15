@@ -60,6 +60,21 @@ input_schema_json = '''
     )
 }
 
+fn described_tool(name: &str, description: &str, effect: bool) -> String {
+    format!(
+        r#"[[service.tools]]
+name = "{name}"
+description = "{description}"
+effect = {effect}
+input_schema_json = '''
+{{"type":"object","additionalProperties":false,
+ "properties":{{"text":{{"type":"string","minLength":1,"maxLength":1024}}}},
+ "required":[]}}
+'''
+"#
+    )
+}
+
 impl Fixture {
     fn new() -> Self {
         Self::with_config(None)
@@ -496,6 +511,95 @@ fn stale_discovery_after_an_owned_service_crash_marks_outcomes_and_stops() {
     assert!(!fixture.home.join("discovery.json").exists());
     drop(input);
     let _ = connector.wait();
+}
+
+#[test]
+fn tools_search_projects_a_relevant_subset_over_the_connector() {
+    // A catalog large enough that a cold caller would not want to list it
+    // all, with one intent-bearing tool among synthetic inventory noise.
+    let mut tools = String::new();
+    tools.push_str(&described_tool(
+        "fixture_conversation_delete",
+        "Delete a conversation and all of its messages",
+        true,
+    ));
+    tools.push_str(&described_tool(
+        "fixture_conversation_list",
+        "List every conversation in the workspace",
+        false,
+    ));
+    tools.push_str(&described_tool(
+        "fixture_email_send",
+        "Send an email message to a recipient",
+        false,
+    ));
+    tools.push_str(&described_tool(
+        "fixture_file_read",
+        "Read a local file from disk",
+        false,
+    ));
+    for number in 0..24 {
+        tools.push_str(&described_tool(
+            &format!("fixture_noise_{number:02}"),
+            "Synthetic inventory bookkeeping operation",
+            false,
+        ));
+    }
+    let fixture = Fixture::with_config(Some(format!(
+        r#"[server]
+name = "searching"
+version = "0.1.0"
+
+{alpha}
+"#,
+        alpha = service_block("alpha", r#""fixture""#, "", &tools),
+    )));
+    assert_eq!(fixture.lifecycle("start")["state"], "running");
+    let mut connector = fixture.connector("fixture");
+    let mut input = connector.stdin.take().unwrap();
+    let mut output = BufReader::new(connector.stdout.take().unwrap());
+    initialize(&mut input, &mut output);
+
+    let found = exchange(
+        &mut input,
+        &mut output,
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/search","params":{"query":"delete a conversation","limit":3}}),
+    );
+    assert_eq!(found["result"]["query"], "delete a conversation");
+    assert_eq!(found["result"]["limit"], 3);
+    assert_eq!(
+        found["result"]["tools"][0]["name"],
+        "fixture_conversation_delete"
+    );
+    assert_eq!(
+        found["result"]["matches"][0]["name"],
+        "fixture_conversation_delete"
+    );
+    let returned = found["result"]["tools"].as_array().unwrap();
+    assert!(returned.len() <= 3);
+    assert_eq!(found["result"]["total"], 2);
+    assert!(
+        returned
+            .iter()
+            .all(|tool| tool["name"] != "fixture_email_send"),
+        "the unrelated tool must not enter the projected subset"
+    );
+
+    // The projected entry is complete and callable through the same
+    // connector, with the ordinary routing and admission rules.
+    let called = exchange(
+        &mut input,
+        &mut output,
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"fixture_conversation_delete","arguments":{"text":"x"}}}),
+    );
+    assert_eq!(
+        called["result"]["structuredContent"]["request"]["name"],
+        "fixture_conversation_delete"
+    );
+
+    drop(input);
+    assert!(connector.wait().unwrap().success());
+    assert_eq!(fixture.lifecycle("stop")["state"], "stopped");
 }
 
 #[test]
