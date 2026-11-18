@@ -30,7 +30,7 @@
 //! instead of inviting a replay that could double a real-world effect.
 
 use crate::McpApplicationError;
-use crate::registry::{Channel, ToolHandler, ToolRequest};
+use crate::registry::{Channel, ToolHandler, ToolRequest, reserved_context_attribute};
 use anyhow::{Result, anyhow, ensure};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
@@ -299,13 +299,18 @@ impl ToolHandler for NativeBackend {
 /// Declared context attributes flatten into the caller scope, keeping the
 /// distinction the lifted contract draws: an attribute the caller never sent
 /// is absent, while an empty one cannot arrive at all — the header admission
-/// already rejected it.
+/// already rejected it. `providerId` is written last and reserved names are
+/// never flattened: the backend always sees the identity admission proved,
+/// even for a caller context constructed outside the declared channel.
 fn call_envelope(request: &ToolRequest<'_>) -> Value {
     let mut scope = Map::new();
-    scope.insert("providerId".to_owned(), json!(request.caller.provider_id));
     for (attribute, value) in &request.caller.attributes {
+        if reserved_context_attribute(attribute) {
+            continue;
+        }
         scope.insert(attribute.clone(), json!(value));
     }
+    scope.insert("providerId".to_owned(), json!(request.caller.provider_id));
     json!({"name": request.tool, "arguments": request.arguments, "caller": scope})
 }
 
@@ -391,6 +396,30 @@ mod tests {
         );
         // The authenticated flag never crosses the backend boundary.
         assert!(envelope["caller"].get("authenticated").is_none());
+    }
+
+    #[test]
+    fn the_envelope_preserves_the_authenticated_identity_over_spoofed_attributes() {
+        // A directly constructed caller context can carry any attribute —
+        // reserved names must never reach the backend, and the providerId
+        // the child sees is the one admission proved, not a declared claim.
+        let arguments = Map::new();
+        let forged = caller(
+            "codex",
+            &[
+                ("providerId", "someone-else"),
+                ("authenticated", "true"),
+                ("conversationId", "conversation:one"),
+            ],
+        );
+        let envelope = call_envelope(&request(&forged, &arguments, Channel::General));
+        assert_eq!(
+            envelope["caller"],
+            json!({
+                "providerId": "codex",
+                "conversationId": "conversation:one",
+            })
+        );
     }
 
     #[test]

@@ -30,6 +30,7 @@ resolver = "3"
 [dependencies]
 anyhow = "1"
 fs2 = "0.4"
+notify = "8.2.0"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # The serving process measures its own bytes against the digest the launcher

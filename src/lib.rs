@@ -12,10 +12,11 @@
 //!   backend, a caller allowlist and an optional control-channel reservation.
 //!   Tool-name collisions across registrations are a startup error. The
 //!   [`Dispatcher`] implements [`McpApplication`] over the registry.
-//! * `search` — the local BM25 catalog index behind the `tools/search`
-//!   extension: top-K natural-language retrieval over tool names,
-//!   descriptions and declared schema prose, so a caller need not place the
-//!   whole union catalog in its context first.
+//! * `search` — the generic local retrieval core: Okapi BM25 + lightweight
+//!   semantic scoring over any caller-supplied text-slice collection. The
+//!   `tools/search` extension is one adapter over it; hosts can also mount
+//!   [`retrieval_registration`] to serve `text_search`/`text_similarity` to
+//!   their own admitted callers for offline dedup and context selection.
 //! * `transport` + `connector` + `lifecycle` + `private_state` — the
 //!   authenticated numeric-loopback HTTP service (exact-Host check, Origin
 //!   omission, per-caller ephemeral bearer tokens in owner-only discovery),
@@ -52,8 +53,10 @@ pub use application::{
 pub use backend::{InProcessBackend, NativeBackend, NativeSpec, REQUEST_PLACEHOLDER};
 pub use registry::{CallerContext, ContextField, Registration, Registry, ToolSpec};
 pub use search::{
-    DEFAULT_SEARCH_LIMIT, MAX_SEARCH_LIMIT, MAX_SEARCH_QUERY_BYTES, SearchResults, ToolMatch,
-    ToolSearchIndex,
+    DEFAULT_SEARCH_LIMIT, MAX_RETRIEVAL_DOCUMENT_BYTES, MAX_RETRIEVAL_DOCUMENTS,
+    MAX_RETRIEVAL_TOTAL_BYTES, MAX_SEARCH_LIMIT, MAX_SEARCH_QUERY_BYTES, MAX_SIMILARITY_DOCUMENTS,
+    MAX_SIMILARITY_PAIRS, ScoredMatch, SearchResults, TEXT_SEARCH_TOOL, TEXT_SIMILARITY_TOOL,
+    TextIndex, TextSlice, ToolMatch, ToolSearchIndex, retrieval_registration, semantic_similarity,
 };
 pub use server::*;
 pub use wire::*;
