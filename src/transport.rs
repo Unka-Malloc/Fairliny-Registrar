@@ -14,13 +14,14 @@ use crate::{
 use anyhow::{Result, anyhow};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -55,6 +56,15 @@ pub(crate) struct DiscoveryDocument {
     /// Effect-bearing tool names: a call to one whose transport failed
     /// mid-flight has an uncertain outcome and must never be replayed.
     pub(crate) effect_tools: Vec<String>,
+    /// Control-channel tool names: the connector reserves admission
+    /// capacity for this path so a cancellation is never shed with
+    /// saturated ordinary work.
+    pub(crate) control_tools: Vec<String>,
+    /// The per-generation peer key. The owning service proves itself on
+    /// each connection by answering a fresh challenge HMACed with it; a
+    /// substituted listener holding only the abandoned port cannot, so
+    /// stale discovery fails closed before any Bearer or payload crosses.
+    pub(crate) peer_key: String,
 }
 
 /// One caller's authenticated loopback identity. `PartialEq` compares only
@@ -67,6 +77,8 @@ pub struct ConnectorDiscovery {
     bearer_token: String,
     pub(crate) context_headers: Vec<ContextField>,
     pub(crate) effect_tools: Vec<String>,
+    pub(crate) control_tools: Vec<String>,
+    pub(crate) peer_key: String,
 }
 
 impl PartialEq for ConnectorDiscovery {
@@ -80,7 +92,7 @@ impl PartialEq for ConnectorDiscovery {
 /// drains in-flight connections and removes only the discovery generation it
 /// itself published.
 pub struct HttpService {
-    stop: Arc<AtomicBool>,
+    signals: Arc<ServiceSignals>,
     thread: Option<JoinHandle<()>>,
     discovery_path: PathBuf,
     pub(crate) generation: String,
@@ -102,8 +114,10 @@ impl HttpService {
         definition: McpServerDefinition,
         context_fields: Vec<ContextField>,
     ) -> Result<Self> {
+        // The listener blocks in accept: an idle service spends nothing on
+        // wakeups. Stopping injects one wake connection, and the drain is
+        // signalled by the last connection permit dropping.
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
-        listener.set_nonblocking(true)?;
         let address = listener.local_addr()?;
         if !address.ip().is_loopback() {
             return Err(anyhow!("flr_loopback_required"));
@@ -123,6 +137,13 @@ impl HttpService {
         // connector distinguish "this caller has no seat" from "the service
         // is unreachable", without consulting a list of its own.
         let control_token = format!(
+            "{}{}",
+            uuid::Uuid::new_v4().simple(),
+            uuid::Uuid::new_v4().simple()
+        );
+        // The peer key the service alone holds: proof of it gates every
+        // connection before Bearer material crosses the wire.
+        let peer_key = format!(
             "{}{}",
             uuid::Uuid::new_v4().simple(),
             uuid::Uuid::new_v4().simple()
@@ -152,6 +173,8 @@ impl HttpService {
                 control_token: control_token.clone(),
                 context_headers: context_fields.clone(),
                 effect_tools: application.effect_tools(),
+                control_tools: application.control_tools(),
+                peer_key: peer_key.clone(),
             },
         )?;
         let probe_identity = ConnectorDiscovery {
@@ -164,27 +187,29 @@ impl HttpService {
                 .ok_or_else(|| anyhow!("flr_unavailable"))?,
             context_headers: Vec::new(),
             effect_tools: Vec::new(),
+            control_tools: Vec::new(),
+            peer_key: peer_key.clone(),
         };
-        let stop = Arc::new(AtomicBool::new(false));
+        let signals = Arc::new(ServiceSignals::default());
         let session_idle_ttl = Arc::new(AtomicU64::new(SESSION_IDLE_TTL.as_millis() as u64));
         let service = Arc::new(ServiceState {
             application,
             engine,
             tokens,
             control_token,
+            peer_key,
             context_fields,
-            stop: Arc::clone(&stop),
+            signals: Arc::clone(&signals),
             sessions: Mutex::new(HashMap::new()),
             session_idle_ttl: Arc::clone(&session_idle_ttl),
-            active_connections: AtomicUsize::new(0),
+            connections: ConnectionCounter::default(),
             active_tool_calls: AtomicUsize::new(0),
             active_control_calls: AtomicUsize::new(0),
             address,
         });
-        let thread_stop = Arc::clone(&stop);
         let thread = match thread::Builder::new()
             .name("flr-http".to_owned())
-            .spawn(move || serve(listener, service, thread_stop))
+            .spawn(move || serve(listener, service))
         {
             Ok(thread) => thread,
             Err(error) => {
@@ -193,7 +218,7 @@ impl HttpService {
             }
         };
         Ok(Self {
-            stop,
+            signals,
             thread: Some(thread),
             discovery_path,
             generation,
@@ -215,7 +240,14 @@ impl HttpService {
     }
 
     pub fn stopped(&self) -> bool {
-        self.stop.load(Ordering::Acquire)
+        self.signals.stop_requested()
+    }
+
+    /// Wait until the service is asked to stop or the listener thread ends —
+    /// the two exits `flr serve` watches for, with no poll interval: the
+    /// signal fires exactly when the accept loop's drain completes.
+    pub fn wait_exit(&self) {
+        self.signals.wait_exit();
     }
 
     pub fn healthy(&self) -> bool {
@@ -328,8 +360,20 @@ impl HttpService {
 
 impl Drop for HttpService {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        let _ = TcpStream::connect_timeout(&self.address, Duration::from_millis(100));
+        self.signals.request_stop();
+        // Wake the blocking accept so the listener notices the request: a
+        // fresh connection is the only portable unblock, so send it a few
+        // times rather than betting a drop on one SYN reaching the backlog.
+        for _ in 0..4 {
+            wake_listener(self.address);
+            if self
+                .thread
+                .as_ref()
+                .is_some_and(|thread| thread.is_finished())
+            {
+                break;
+            }
+        }
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -341,18 +385,148 @@ struct ServiceState {
     application: Dispatcher,
     engine: McpServerEngine<Dispatcher>,
     control_token: String,
-    stop: Arc<AtomicBool>,
+    /// The per-generation key the `/control/peer` challenge answers with.
+    peer_key: String,
     tokens: HashMap<String, String>,
     context_fields: Vec<ContextField>,
+    signals: Arc<ServiceSignals>,
     sessions: Mutex<HashMap<String, ServerSession>>,
     /// The idle TTL the reaper enforces, in milliseconds. A field rather
     /// than the bare constant so a test can shrink it without an hour of
     /// wall-clock idle; production only ever stores `SESSION_IDLE_TTL`.
     session_idle_ttl: Arc<AtomicU64>,
-    active_connections: AtomicUsize,
+    connections: ConnectionCounter,
     active_tool_calls: AtomicUsize,
     active_control_calls: AtomicUsize,
     address: SocketAddr,
+}
+
+/// Lifecycle signals the listener thread and its supervisor share: a stop
+/// request every loop checks, and listener completion once the accept loop
+/// exited and every admitted connection settled. Both are edges on a
+/// condvar — nobody pays a poll interval to notice them.
+#[derive(Default)]
+struct ServiceSignals {
+    flags: Mutex<SignalFlags>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct SignalFlags {
+    stop: bool,
+    listener_done: bool,
+}
+
+impl ServiceSignals {
+    fn stop_requested(&self) -> bool {
+        self.flags
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .stop
+    }
+
+    fn request_stop(&self) {
+        self.flags
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .stop = true;
+        self.changed.notify_all();
+    }
+
+    /// The listener calls this exactly once, after its drain completed.
+    fn listener_done(&self) {
+        self.flags
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .listener_done = true;
+        self.changed.notify_all();
+    }
+
+    /// `flr serve` parks here: a stop request or the listener ending are
+    /// the only exits, and both are signalled rather than observed.
+    fn wait_exit(&self) {
+        let mut flags = self
+            .flags
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        while !flags.stop && !flags.listener_done {
+            flags = self
+                .changed
+                .wait(flags)
+                .unwrap_or_else(|poison| poison.into_inner());
+        }
+    }
+
+    /// The control-stop exchange parks here until the accept loop exited
+    /// and the drain settled — its 202 is then the generation's completion
+    /// signal, not a poll's guess.
+    fn wait_listener_done(&self) {
+        let mut flags = self
+            .flags
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        while !flags.listener_done {
+            flags = self
+                .changed
+                .wait(flags)
+                .unwrap_or_else(|poison| poison.into_inner());
+        }
+    }
+}
+
+/// The accepted-connection count plus its drain signal. Shutdown advances
+/// on the last permit dropping, never on a timed sweep.
+#[derive(Default)]
+struct ConnectionCounter {
+    count: Mutex<usize>,
+    drained: Condvar,
+}
+
+impl ConnectionCounter {
+    /// Take a slot, or refuse: the caller sheds a connection the bound
+    /// cannot hold.
+    fn acquire(&self, limit: usize) -> bool {
+        let mut count = self
+            .count
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if *count >= limit {
+            return false;
+        }
+        *count += 1;
+        true
+    }
+
+    fn release(&self) {
+        let mut count = self
+            .count
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            self.drained.notify_all();
+        }
+    }
+
+    /// The listener's drain: blocks until every accepted permit dropped.
+    fn wait_drained(&self) {
+        let mut count = self
+            .count
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        while *count != 0 {
+            count = self
+                .drained
+                .wait(count)
+                .unwrap_or_else(|poison| poison.into_inner());
+        }
+    }
+}
+
+/// Wake a blocking accept: one short connection the loop discards on its
+/// stop check. Callers retry it — a dropped wake cannot strand the loop.
+fn wake_listener(address: SocketAddr) {
+    let _ = TcpStream::connect_timeout(&address, Duration::from_millis(100));
 }
 
 /// The session-bound caller attributes, keyed by declared attribute name.
@@ -428,48 +602,69 @@ fn merge_session_caller_binding(
     merged
 }
 
-fn serve(listener: TcpListener, service: Arc<ServiceState>, stop: Arc<AtomicBool>) {
-    while !stop.load(Ordering::Acquire) {
+fn serve(listener: TcpListener, service: Arc<ServiceState>) {
+    loop {
+        if service.signals.stop_requested() {
+            break;
+        }
         match listener.accept() {
             Ok((stream, peer)) => {
-                if !peer.ip().is_loopback()
-                    || service
-                        .active_connections
-                        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
-                            (count < MAX_HTTP_CONNECTIONS).then_some(count + 1)
-                        })
-                        .is_err()
-                {
+                // A wake connection lands only after the flag was set:
+                // noticing it here ends the loop without spending a permit.
+                if service.signals.stop_requested() {
+                    break;
+                }
+                if !peer.ip().is_loopback() || !service.connections.acquire(MAX_HTTP_CONNECTIONS) {
                     continue;
                 }
                 let request_service = Arc::clone(&service);
                 if thread::Builder::new()
                     .name("flr-request".to_owned())
                     .spawn(move || {
-                        let _permit = ConnectionPermit(&request_service.active_connections);
-                        let _ = handle_connection(stream, &request_service);
+                        let permit = ConnectionPermit::new(&request_service.connections);
+                        let _ = handle_connection(stream, &request_service, permit);
                     })
                     .is_err()
                 {
-                    service.active_connections.fetch_sub(1, Ordering::AcqRel);
+                    service.connections.release();
                 }
-            }
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(10));
             }
             Err(_) => thread::sleep(Duration::from_millis(10)),
         }
     }
-    while service.active_connections.load(Ordering::Acquire) != 0 {
-        thread::sleep(Duration::from_millis(10));
+    // Admitted work settles before the listener reports completion: the
+    // drain advances on the last permit dropping, never on a timed sweep.
+    service.connections.wait_drained();
+    service.signals.listener_done();
+}
+
+/// One accepted connection's slot in the drain accounting. Dropping it
+/// releases the slot; `release` gives it back early for the control-stop
+/// path, whose own answer must outlive the drain it waits on.
+struct ConnectionPermit<'a> {
+    counter: &'a ConnectionCounter,
+    released: bool,
+}
+
+impl<'a> ConnectionPermit<'a> {
+    fn new(counter: &'a ConnectionCounter) -> Self {
+        Self {
+            counter,
+            released: false,
+        }
+    }
+
+    fn release(mut self) {
+        self.counter.release();
+        self.released = true;
     }
 }
 
-struct ConnectionPermit<'a>(&'a AtomicUsize);
-
 impl Drop for ConnectionPermit<'_> {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
+        if !self.released {
+            self.counter.release();
+        }
     }
 }
 
@@ -480,7 +675,11 @@ struct HttpRequest {
     body: Vec<u8>,
 }
 
-fn handle_connection(mut stream: TcpStream, service: &ServiceState) -> Result<()> {
+fn handle_connection(
+    mut stream: TcpStream,
+    service: &ServiceState,
+    permit: ConnectionPermit<'_>,
+) -> Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(3)))?;
     stream.set_write_timeout(Some(Duration::from_secs(3)))?;
     // The served definition is the single frame-bound source: what the
@@ -500,6 +699,25 @@ fn handle_connection(mut stream: TcpStream, service: &ServiceState) -> Result<()
     if request.headers.contains_key("origin") {
         return write_http(&mut stream, 400, &[], b"");
     }
+    // The unauthenticated pre-flight a client runs before trusting the
+    // endpoint: only the genuine generation can answer a fresh challenge
+    // with the owner-only peer key. The proof itself reveals nothing — a
+    // challenge/HMAC pair is a random oracle against a 256-bit key.
+    if request.method == "GET" && request.path == "/control/peer" {
+        let Some(challenge) = request.headers.get("x-flr-peer-challenge") else {
+            return write_http(&mut stream, 400, &[], b"");
+        };
+        if !lowercase_hex(challenge, 32) {
+            return write_http(&mut stream, 400, &[], b"");
+        }
+        let proof = peer_proof(&service.peer_key, challenge);
+        return write_http(
+            &mut stream,
+            200,
+            &[("content-type", "text/plain")],
+            proof.as_bytes(),
+        );
+    }
     let Some(token) = request
         .headers
         .get("authorization")
@@ -514,7 +732,13 @@ fn handle_connection(mut stream: TcpStream, service: &ServiceState) -> Result<()
         if !constant_time_eq(token, &service.control_token) {
             return write_http(&mut stream, 401, &[], b"");
         }
-        service.stop.store(true, Ordering::Release);
+        service.signals.request_stop();
+        wake_listener(service.address);
+        // This connection's own permit would deadlock the drain it waits
+        // for: hand the slot back, then answer only once the generation
+        // finished draining — the 202 is the caller's completion signal.
+        permit.release();
+        service.signals.wait_listener_done();
         return write_http(&mut stream, 202, &[], b"");
     }
     if service.context_fields.iter().any(|field| {
@@ -849,6 +1073,80 @@ fn write_http(
     Ok(())
 }
 
+fn hex_decode(text: &str) -> Vec<u8> {
+    text.as_bytes()
+        .chunks_exact(2)
+        .filter_map(|pair| {
+            let high = (pair[0] as char).to_digit(16)?;
+            let low = (pair[1] as char).to_digit(16)?;
+            Some(((high << 4) | low) as u8)
+        })
+        .collect()
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    let mut text = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        text.push_str(&format!("{byte:02x}"));
+    }
+    text
+}
+
+/// RFC 2104 HMAC-SHA256 — the peer proof's only primitive, built on the
+/// digest the crate already carries.
+fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
+    const BLOCK: usize = 64;
+    let mut padded = [0u8; BLOCK];
+    if key.len() > BLOCK {
+        padded[..32].copy_from_slice(&Sha256::digest(key));
+    } else {
+        padded[..key.len()].copy_from_slice(key);
+    }
+    let mut inner = Sha256::new();
+    inner.update(padded.map(|byte| byte ^ 0x36));
+    inner.update(message);
+    let mut outer = Sha256::new();
+    outer.update(padded.map(|byte| byte ^ 0x5c));
+    outer.update(inner.finalize());
+    outer.finalize().into()
+}
+
+/// The HMAC a peer must answer for a fresh challenge: `peer_key` and
+/// `challenge` are the lowercase-hex forms the discovery document and the
+/// request header carry. Only a holder of the owner-only key can produce
+/// it, and each challenge is minted per exchange so a recorded proof is
+/// worthless against the next connection.
+fn peer_proof(peer_key: &str, challenge: &str) -> String {
+    hex_encode(&hmac_sha256(&hex_decode(peer_key), &hex_decode(challenge)))
+}
+
+/// Prove the endpoint still belongs to the generation this discovery names,
+/// before any Bearer, caller context or MCP payload crosses. A substituted
+/// listener holding only the abandoned port cannot answer a fresh
+/// challenge; a crashed generation's port is simply closed. Both fail here
+/// rather than after confidential material already left.
+pub(crate) fn prove_service_generation(
+    agent: &ureq::Agent,
+    endpoint: &str,
+    peer_key: &str,
+) -> bool {
+    let Some(base) = endpoint.strip_suffix("/mcp") else {
+        return false;
+    };
+    let challenge = uuid::Uuid::new_v4().simple().to_string();
+    agent
+        .get(&format!("{base}/control/peer"))
+        .set("x-flr-peer-challenge", &challenge)
+        .call()
+        .ok()
+        .and_then(|response| {
+            (response.status() == 200)
+                .then(|| response.into_string().ok())
+                .flatten()
+        })
+        .is_some_and(|proof| constant_time_eq(proof.trim(), &peer_proof(peer_key, &challenge)))
+}
+
 fn constant_time_eq(left: &str, right: &str) -> bool {
     if left.len() != right.len() {
         return false;
@@ -910,6 +1208,7 @@ fn valid_discovery_document(document: &DiscoveryDocument) -> bool {
         && valid_port
         && lowercase_hex(&document.generation, 32)
         && lowercase_hex(&document.control_token, 64)
+        && lowercase_hex(&document.peer_key, 64)
         && !document.tokens.is_empty()
         && document
             .tokens
@@ -923,6 +1222,11 @@ fn valid_discovery_document(document: &DiscoveryDocument) -> bool {
         && document.effect_tools.len() <= MAX_PUBLISHED_TOOLS
         && document
             .effect_tools
+            .iter()
+            .all(|tool| valid_tool_name(tool))
+        && document.control_tools.len() <= MAX_PUBLISHED_TOOLS
+        && document
+            .control_tools
             .iter()
             .all(|tool| valid_tool_name(tool))
 }
@@ -1013,6 +1317,8 @@ pub fn load_connector_discovery(
         bearer_token: token,
         context_headers: document.context_headers,
         effect_tools: document.effect_tools,
+        control_tools: document.control_tools,
+        peer_key: document.peer_key,
     })
 }
 
@@ -1026,8 +1332,11 @@ struct ExchangeDeadline {
 }
 
 /// Why an exchange failed before the caller could see a status line —
-/// call sites keep only their own error naming.
+/// call sites keep only their own error naming. `StalePeer` is distinct
+/// from `Transport`: a peer that failed the generation proof never saw
+/// the request, so nothing was sent and nothing may have executed.
 enum ExchangeFailure {
+    StalePeer,
     Transport,
     ResponseTooLarge,
 }
@@ -1048,6 +1357,10 @@ fn exchange(
 ) -> Result<(u16, Option<String>, Vec<u8>), ExchangeFailure> {
     let mut builder = ureq::AgentBuilder::new()
         .redirects(0)
+        // Never an environment proxy: an authenticated exchange to a
+        // loopback peer must connect directly, or the proxy sees the
+        // Bearer and the payload.
+        .try_proxy_from_env(false)
         .timeout_connect(deadline.connect);
     if let Some(read) = deadline.read {
         builder = builder.timeout_read(read);
@@ -1055,8 +1368,11 @@ fn exchange(
     if let Some(write) = deadline.write {
         builder = builder.timeout_write(write);
     }
-    let mut request = builder
-        .build()
+    let agent = builder.build();
+    if !prove_service_generation(&agent, &discovery.endpoint, &discovery.peer_key) {
+        return Err(ExchangeFailure::StalePeer);
+    }
+    let mut request = agent
         .post(&discovery.endpoint)
         .set(
             "authorization",
@@ -1099,6 +1415,39 @@ fn exchange(
     Ok((status, session, body))
 }
 
+/// Why the connector's exchange failed before a status line — each cause
+/// maps to a different replay verdict, so they are never collapsed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ConnectorExchangeError {
+    /// The peer failed the per-generation proof: nothing was sent, so the
+    /// request provably did not execute — the connector may re-present it
+    /// against a fresh generation.
+    StalePeer,
+    /// Delivery of a request that left the boundary could not be confirmed:
+    /// it may have executed.
+    Transport,
+    /// The answer exceeded the negotiated frame bound.
+    ResponseTooLarge,
+}
+
+impl ConnectorExchangeError {
+    pub const fn code(&self) -> &'static str {
+        match self {
+            Self::StalePeer => "flr_connector_stale_peer",
+            Self::Transport => "flr_connector_transport_failed",
+            Self::ResponseTooLarge => "flr_connector_response_too_large",
+        }
+    }
+}
+
+impl std::fmt::Display for ConnectorExchangeError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.code())
+    }
+}
+
+impl std::error::Error for ConnectorExchangeError {}
+
 /// The connector's exchange with the served endpoint. `definition` carries
 /// the revision set and frame bound the client enforces — the same
 /// `McpServerDefinition` predicate the serving side checks, so server and
@@ -1109,9 +1458,9 @@ pub fn connector_exchange(
     protocol_revision: &str,
     body: &[u8],
     definition: &McpServerDefinition,
-) -> Result<(u16, Option<String>, Vec<u8>)> {
+) -> Result<(u16, Option<String>, Vec<u8>), ConnectorExchangeError> {
     if !definition.supports_protocol_revision(protocol_revision) {
-        return Err(anyhow!("flr_protocol_revision_invalid"));
+        return Err(ConnectorExchangeError::Transport);
     }
     exchange(
         discovery,
@@ -1126,21 +1475,24 @@ pub fn connector_exchange(
         },
         true,
     )
-    .map_err(|failure| {
-        anyhow!(match failure {
-            ExchangeFailure::Transport => "flr_connector_transport_failed",
-            ExchangeFailure::ResponseTooLarge => "flr_connector_response_too_large",
-        })
+    .map_err(|failure| match failure {
+        ExchangeFailure::StalePeer => ConnectorExchangeError::StalePeer,
+        ExchangeFailure::Transport => ConnectorExchangeError::Transport,
+        ExchangeFailure::ResponseTooLarge => ConnectorExchangeError::ResponseTooLarge,
     })
 }
 
 pub fn connector_close_session(discovery: &ConnectorDiscovery, session_id: &str) -> Result<()> {
     let agent = ureq::AgentBuilder::new()
         .redirects(0)
+        .try_proxy_from_env(false)
         .timeout_connect(Duration::from_secs(2))
         .timeout_read(Duration::from_secs(3))
         .timeout_write(Duration::from_secs(3))
         .build();
+    if !prove_service_generation(&agent, &discovery.endpoint, &discovery.peer_key) {
+        return Err(anyhow!("flr_connector_close_failed"));
+    }
     let response = agent
         .delete(&discovery.endpoint)
         .set(
@@ -1180,6 +1532,7 @@ fn health_exchange(
     )
     .map_err(|failure| {
         anyhow!(match failure {
+            ExchangeFailure::StalePeer => "flr_health_stale_peer",
             ExchangeFailure::Transport => "flr_health_transport_failed",
             ExchangeFailure::ResponseTooLarge => "flr_health_response_too_large",
         })
@@ -1200,11 +1553,16 @@ pub fn connector_health(discovery: &ConnectorDiscovery) -> bool {
     let Some(endpoint) = discovery.endpoint.strip_suffix("/mcp") else {
         return false;
     };
-    ureq::AgentBuilder::new()
+    let agent = ureq::AgentBuilder::new()
         .redirects(0)
+        .try_proxy_from_env(false)
         .timeout_connect(Duration::from_secs(2))
         .timeout_read(Duration::from_secs(2))
-        .build()
+        .build();
+    if !prove_service_generation(&agent, &discovery.endpoint, &discovery.peer_key) {
+        return false;
+    }
+    agent
         .get(&format!("{endpoint}/health"))
         .set(
             "authorization",
@@ -1436,7 +1794,11 @@ mod tests {
             &definition,
         );
         let session = session.expect("initialize mints a session");
-        service.set_session_idle_ttl(Duration::from_millis(60));
+        // The TTL must exceed the spawn + connect + admission window of the
+        // in-flight call, or on a slow runner the row is reaped before the
+        // call pins it and the proof cannot run. The margin is test slack,
+        // not a product deadline.
+        service.set_session_idle_ttl(Duration::from_millis(500));
 
         // A session-bound call that runs well past the TTL.
         let call_body = encode_http_body(
@@ -1460,7 +1822,7 @@ mod tests {
         started_rx
             .recv_timeout(Duration::from_secs(10))
             .expect("the call is in-flight");
-        thread::sleep(Duration::from_millis(100));
+        thread::sleep(Duration::from_millis(800));
 
         // The reap this admission runs must keep the pinned row: a second
         // session-bound frame is still served, never 404.
@@ -1477,7 +1839,7 @@ mod tests {
         assert_eq!(status, 200, "the pinned call completes normally");
 
         // Released and idle again: the next table access collects the row.
-        thread::sleep(Duration::from_millis(100));
+        thread::sleep(Duration::from_millis(800));
         let (status, _, _) = exchange_or_retry(&discovery, Some(&session), &list_body, &definition);
         assert_eq!(status, 404, "an idle unpinned session is reaped");
 
@@ -1551,6 +1913,8 @@ mod tests {
             ]),
             context_headers: context_fields(),
             effect_tools: vec!["delegate".to_owned()],
+            control_tools: vec!["cancel".to_owned()],
+            peer_key: "e".repeat(64),
         };
         assert!(valid_discovery_document(&valid()));
         for endpoint in [
@@ -1602,6 +1966,8 @@ mod tests {
             tokens: HashMap::from([("some-new-caller".to_owned(), "b".repeat(64))]),
             context_headers: Vec::new(),
             effect_tools: Vec::new(),
+            control_tools: Vec::new(),
+            peer_key: "e".repeat(64),
         };
         assert!(valid_discovery_document(&document));
         assert!(valid_caller_id("some-new-caller"));

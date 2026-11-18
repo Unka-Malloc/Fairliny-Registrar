@@ -60,8 +60,10 @@ fn main() -> anyhow::Result<()> {
         authenticated: true,
     };
     let stdin = std::io::stdin();
-    let stdout = std::io::stdout();
-    serve_stdio(&engine, &caller, stdin.lock(), stdout.lock())?;
+    // The writer must be Send: tool calls execute on bounded worker slots
+    // and write their serialized frames through it. `Stdout` is a Send
+    // handle with its own internal lock — `StdoutLock` is not Send.
+    serve_stdio(&engine, &caller, stdin.lock(), std::io::stdout())?;
     Ok(())
 }
 ```
@@ -187,6 +189,18 @@ for the best `limit` matches (default 10, max 100), plus each score and the
 total number of matching tools. `tools/list` is unchanged and still serves
 the complete catalog; the index is built once from the catalog snapshot
 because the advertised capability is `listChanged: false`.
+
+The retrieval core underneath is generic: `TextIndex` scores any
+caller-supplied text-slice collection — BM25 plus cosine similarity over
+padded character trigrams — so knowledge dedup, code indexing, context
+selection and catalog search share one deterministic, model-free kernel.
+Embedding hosts can mount it for their own admitted callers with
+`retrieval_registration(name, version, callers)`, which declares two
+non-effect tools: `text_search` (`{documents, query, limit?, mode?}` →
+ranked `{index, score}` matches; `mode` is `keyword` or `hybrid`) and
+`text_similarity` (`{left, right}` for one pair, or `{documents}` for the
+whole upper triangle of a ≤64-slice collection). Collection sizes and byte
+volumes are bounded in the declared schemas and enforced fail-closed.
 
 ## Choosing
 

@@ -67,6 +67,15 @@ fn valid_context_env_name(value: &str) -> bool {
             .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_')
 }
 
+/// The caller-scope names only the admission layer may occupy. `providerId`
+/// is who the bearer token proved is calling; `authenticated` is the
+/// admission verdict itself. A declared context field must never alias
+/// either — a caller who could declare them would present a different
+/// identity to the backend than the one admission checked.
+pub(crate) fn reserved_context_attribute(value: &str) -> bool {
+    matches!(value, "providerId" | "authenticated")
+}
+
 /// One caller-context channel between the connector and the service: the
 /// environment variable the connector reads, the loopback header it forwards,
 /// and the caller-scope attribute the backend receives.
@@ -104,6 +113,7 @@ impl ContextField {
     pub(crate) fn validate(&self) -> Result<()> {
         ensure!(
             valid_context_attribute(&self.attribute)
+                && !reserved_context_attribute(&self.attribute)
                 && valid_context_header_name(&self.header)
                 && valid_context_env_name(&self.env),
             "flr_context_field_invalid"
@@ -301,6 +311,7 @@ pub struct Registry {
     callers: BTreeSet<String>,
     control_limit: usize,
     effect_tools: BTreeSet<String>,
+    control_tools: BTreeSet<String>,
 }
 
 impl Registry {
@@ -315,6 +326,7 @@ impl Registry {
         let mut callers = BTreeSet::new();
         let mut control_limit = 0_usize;
         let mut effect_tools = BTreeSet::new();
+        let mut control_tools = BTreeSet::new();
         for (service, registration) in registrations.iter().enumerate() {
             callers.extend(registration.callers.iter().cloned());
             if registration.control_session_reserved() {
@@ -330,6 +342,9 @@ impl Registry {
                 if spec.effect {
                     effect_tools.insert(spec.name().to_owned());
                 }
+                if spec.control {
+                    control_tools.insert(spec.name().to_owned());
+                }
                 catalog.push(spec.catalog_entry.clone());
             }
         }
@@ -340,6 +355,7 @@ impl Registry {
             callers,
             control_limit: control_limit.max(1),
             effect_tools,
+            control_tools,
         })
     }
 
@@ -372,6 +388,13 @@ impl Registry {
     /// call whose outcome is uncertain after a transport failure. No replay.
     pub fn effect_tools(&self) -> Vec<String> {
         self.effect_tools.iter().cloned().collect()
+    }
+
+    /// Control-channel tools, published in discovery so a connector reserves
+    /// admission capacity for the path cancellations ride — a cancellation
+    /// is never shed because ordinary work saturated the connector.
+    pub fn control_tools(&self) -> Vec<String> {
+        self.control_tools.iter().cloned().collect()
     }
 
     /// How many control permits exist: one per registration that reserved a
@@ -601,6 +624,7 @@ mod tests {
         assert_eq!(registry.catalog_names(), vec!["a_one", "a_two", "b_one"]);
         assert_eq!(registry.callers(), vec!["codex", "cursor"]);
         assert_eq!(registry.effect_tools(), vec!["a_two", "b_one"]);
+        assert_eq!(registry.control_tools(), vec!["a_two"]);
         assert!(registry.is_control_tool("a_two"));
         assert!(!registry.is_control_tool("a_one"));
         assert_eq!(registry.control_limit(), 1);
@@ -757,5 +781,15 @@ mod tests {
         assert!(ContextField::new("bad attr", "x-host-a", "HOST_A").is_err());
         assert!(ContextField::new("attr", "Not-Lower", "HOST_A").is_err());
         assert!(ContextField::new("attr", "x-host-a", "lowercase").is_err());
+        // Identity fields are the admission layer's own: declaring either
+        // would let a caller present a different identity downstream than
+        // the one the bearer token proved.
+        for reserved in ["providerId", "authenticated"] {
+            assert!(
+                ContextField::new(reserved, "x-host-a", "HOST_A").is_err(),
+                "{reserved} must be a reserved attribute name"
+            );
+            assert!(reserved_context_attribute(reserved));
+        }
     }
 }
