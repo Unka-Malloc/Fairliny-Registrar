@@ -894,3 +894,66 @@ fn stdio_overload_refuses_the_extra_call_with_its_request_id() {
         );
     }
 }
+
+/// The loop registers a cancellation flag at admission so a cancel racing
+/// the dispatch is not lost; the worker must release that registration on
+/// every exit — calls the engine refuses before dispatch would otherwise
+/// pin an entry forever.
+#[test]
+fn stdio_rejected_calls_release_their_cancellation_registration() {
+    let engine = gate_engine();
+    let caller = "caller:gate".to_owned();
+    let mut input = Vec::new();
+    // A call before initialize: refused without ever dispatching.
+    input.extend(stdio_frame(serde_json::json!({
+        "jsonrpc":"2.0","id":1,"method":"tools/call",
+        "params":{"name":"gate_tool","arguments":{}}
+    })));
+    input.extend(stdio_frame(serde_json::json!({
+        "jsonrpc":"2.0","id":2,"method":"initialize",
+        "params":{"protocolVersion":"2025-06-18","capabilities":{},
+                  "clientInfo":{"name":"fixture","version":"1"}}
+    })));
+    // Invalid arguments, then an unknown tool: both refused before the
+    // handler runs.
+    input.extend(stdio_frame(serde_json::json!({
+        "jsonrpc":"2.0","id":3,"method":"tools/call",
+        "params":{"name":"gate_tool","arguments":{"foreign":true}}
+    })));
+    input.extend(stdio_frame(serde_json::json!({
+        "jsonrpc":"2.0","id":4,"method":"tools/call",
+        "params":{"name":"missing_tool","arguments":{}}
+    })));
+    // A valid call cancelled mid-flight still settles through the same
+    // admission path: its registration is spent, not abandoned.
+    input.extend(stdio_frame(serde_json::json!({
+        "jsonrpc":"2.0","id":5,"method":"tools/call",
+        "params":{"name":"gate_tool","arguments":{}}
+    })));
+    input.extend(stdio_frame(serde_json::json!({
+        "jsonrpc":"2.0","method":"notifications/cancelled",
+        "params":{"requestId":5}
+    })));
+    let session = McpSessionState::default();
+    let output = crate::server::serve_stdio_with_session(
+        &engine,
+        &caller,
+        Cursor::new(input),
+        Vec::new(),
+        &session,
+    )
+    .unwrap();
+    let responses = responses_by_id(&output);
+    assert_eq!(responses[&1]["error"]["code"], -32002);
+    assert_eq!(responses[&3]["error"]["code"], -32602);
+    assert_eq!(responses[&4]["error"]["code"], -32601);
+    assert_eq!(
+        responses[&5]["error"]["code"], -32800,
+        "the cancelled call settles as cancelled, not as a lost worker"
+    );
+    assert_eq!(
+        session.pending_cancellations(),
+        0,
+        "every admitted call released its registration on exit"
+    );
+}

@@ -32,6 +32,12 @@ const MAX_SESSIONS: usize = 64;
 const MAX_TOOL_WORKERS: usize = 8;
 const MAX_CONTEXT_FIELDS: usize = 16;
 const MAX_PUBLISHED_TOOLS: usize = 256;
+/// The whole peer-proof exchange is tiny and strictly bounded. The limit
+/// lives on the proof itself, not on the caller's exchange deadlines: a
+/// squatter that accepts the abandoned port but never answers must not
+/// suspend a caller inside the challenge — no matter how long that
+/// caller's own exchange is allowed to run.
+const PEER_PROOF_TIMEOUT: Duration = Duration::from_secs(3);
 /// A session no request has touched within this TTL is reaped on the next
 /// table access: a crashed connector cannot hold its slot forever. The TTL
 /// bounds only how long a *dead* session keeps its slot — a live connector
@@ -1124,7 +1130,9 @@ pub(crate) fn peer_proof(peer_key: &str, challenge: &str) -> String {
 /// before any Bearer, caller context or MCP payload crosses. A substituted
 /// listener holding only the abandoned port cannot answer a fresh
 /// challenge; a crashed generation's port is simply closed. Both fail here
-/// rather than after confidential material already left.
+/// rather than after confidential material already left — and a listener
+/// that accepts but never answers fails on the proof's own bound rather
+/// than suspending the caller inside the exchange.
 pub(crate) fn prove_service_generation(
     agent: &ureq::Agent,
     endpoint: &str,
@@ -1137,6 +1145,7 @@ pub(crate) fn prove_service_generation(
     agent
         .get(&format!("{base}/control/peer"))
         .set("x-flr-peer-challenge", &challenge)
+        .timeout(PEER_PROOF_TIMEOUT)
         .call()
         .ok()
         .and_then(|response| {
@@ -1177,6 +1186,14 @@ pub(crate) fn discovery_path_read_only() -> Result<PathBuf> {
 }
 
 fn write_discovery(path: &Path, document: &DiscoveryDocument) -> Result<()> {
+    // Publish nothing the read side would refuse: the generated document
+    // passes the same admission every reader enforces, so a registration
+    // set that outgrows the published bounds fails startup here rather
+    // than stranding a live service behind discovery its own connectors
+    // reject.
+    if !valid_discovery_document(document) {
+        return Err(anyhow!("flr_discovery_invalid"));
+    }
     let text = serde_json::to_string(document)?;
     private_state::atomic_write_private_text_bounded(path, &text, 16 * 1024)
 }
@@ -1976,5 +1993,56 @@ mod tests {
 
         document.tokens.clear();
         assert!(!valid_discovery_document(&document));
+    }
+
+    /// A registration set can validly declare more control tools than the
+    /// reader admits: the writer must refuse to publish that document —
+    /// otherwise the live service would strand itself behind discovery its
+    /// own connectors reject while still holding the generation lease.
+    #[test]
+    fn startup_refuses_discovery_its_own_readers_would_reject() {
+        let _serial = crate::private_state::STATE_ROOT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let root = fixture_root("discovery-limit");
+        // One name past the reader's bound: every name fits the tool
+        // grammar and the document still fits the writer's byte bound.
+        let schema =
+            serde_json::json!({"type":"object","additionalProperties":false,"properties":{}});
+        let tools = (0..=MAX_PUBLISHED_TOOLS)
+            .map(|index| {
+                ToolSpec::declared(&format!("tool_{index}"), None, schema.clone(), true, false)
+                    .unwrap()
+            })
+            .collect::<Vec<_>>();
+        let dispatcher = Dispatcher::from_registrations(vec![
+            Registration::new(
+                "fixture",
+                "1",
+                tools,
+                vec!["fixture".to_owned()],
+                InProcessBackend::new(|_| Ok(serde_json::json!({}))),
+            )
+            .unwrap(),
+        ])
+        .unwrap();
+        let definition = McpServerDefinition {
+            protocol_revision: crate::application::PROTOCOL_REVISION,
+            compatible_protocol_revisions: crate::application::COMPATIBLE_PROTOCOL_REVISIONS,
+            server_name: "fixture-service",
+            server_version: "1",
+            max_message_bytes: crate::application::MAX_MCP_FRAME_BYTES,
+        };
+        assert!(
+            HttpService::start(dispatcher, definition, Vec::new()).is_err(),
+            "a document its own readers reject must fail startup"
+        );
+        assert!(
+            !root.join("discovery.json").exists(),
+            "nothing was published for readers to reject"
+        );
+
+        crate::private_state::clear_state_root_override();
+        fs::remove_dir_all(&root).unwrap();
     }
 }

@@ -180,6 +180,16 @@ impl McpSessionState {
             flag.store(true, Ordering::Release);
         }
     }
+
+    /// Test-only count of the live cancellation registrations: a drained
+    /// session must hold none — every admission releases its entry.
+    #[cfg(test)]
+    pub(crate) fn pending_cancellations(&self) -> usize {
+        self.cancellations
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .len()
+    }
 }
 
 pub struct McpServerEngine<A> {
@@ -679,7 +689,7 @@ fn write_stdio_frame<W: Write>(
 pub fn serve_stdio<A, R, W>(
     engine: &McpServerEngine<A>,
     caller: &A::CallerContext,
-    mut reader: R,
+    reader: R,
     writer: W,
 ) -> Result<W>
 where
@@ -687,7 +697,24 @@ where
     R: BufRead,
     W: Write + Send,
 {
-    let session = McpSessionState::default();
+    serve_stdio_with_session(engine, caller, reader, writer, &McpSessionState::default())
+}
+
+/// `serve_stdio` on a session the caller supplies: tests drive this to
+/// inspect session admission state — the pending cancellation registry —
+/// after the loop drains.
+pub(crate) fn serve_stdio_with_session<A, R, W>(
+    engine: &McpServerEngine<A>,
+    caller: &A::CallerContext,
+    mut reader: R,
+    writer: W,
+    session: &McpSessionState,
+) -> Result<W>
+where
+    A: McpApplication,
+    R: BufRead,
+    W: Write + Send,
+{
     let writer = Arc::new(Mutex::new(writer));
     let max_bytes = engine.definition.max_message_bytes;
     thread::scope(|scope| -> Result<()> {
@@ -748,17 +775,23 @@ where
                 // notification arriving before the worker starts still
                 // marks the same flag the executing call observes.
                 session.cancellation(id);
-                let session = &session;
+                let id = id.clone();
                 let writer = Arc::clone(&writer);
                 workers.push(scope.spawn(move || -> Result<()> {
-                    if let Some(response) = engine.handle(session, caller, message) {
+                    let response = engine.handle(session, caller, message);
+                    // Release the admission-time registration on every exit
+                    // path: calls the engine refuses before dispatch never
+                    // reach its own release, and a settled call's flag is
+                    // already spent.
+                    session.finish(&id);
+                    if let Some(response) = response {
                         write_stdio_frame(&writer, &response, max_bytes)?;
                     }
                     Ok(())
                 }));
                 continue;
             }
-            if let Some(response) = engine.handle(&session, caller, message) {
+            if let Some(response) = engine.handle(session, caller, message) {
                 write_stdio_frame(&writer, &response, max_bytes)?;
             }
         }

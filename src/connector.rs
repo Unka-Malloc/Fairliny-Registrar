@@ -360,12 +360,22 @@ impl DiscoveryCache {
         // Clear first: an event landing mid-read re-dirties the cache
         // instead of being lost inside it.
         self.dirty.store(false, Ordering::Release);
-        let fresh = load_connector_discovery(&self.provider)?;
-        *self
-            .snapshot
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner()) = Some(fresh.clone());
-        Ok(fresh)
+        match load_connector_discovery(&self.provider) {
+            Ok(fresh) => {
+                *self
+                    .snapshot
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner()) = Some(fresh.clone());
+                Ok(fresh)
+            }
+            // A failed refresh installs no replacement: stay dirty so the
+            // next frame re-reads under the admission rules rather than
+            // trusting the superseded snapshot the failed read left in place.
+            Err(error) => {
+                self.dirty.store(true, Ordering::Release);
+                Err(error)
+            }
+        }
     }
 
     /// Force the next frame to re-read: refused peer proofs and watcher
@@ -1164,6 +1174,48 @@ mod tests {
         assert_ne!(rehealed, healed, "the dead session must still be replaced");
 
         drop(service);
+        crate::private_state::clear_state_root_override();
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A failed refresh installs no replacement: the cache stays dirty
+    /// until a validated document is read, so the superseded snapshot is
+    /// never resurrected by the frame after the failed read.
+    #[test]
+    fn a_failed_discovery_refresh_keeps_the_cache_dirty() {
+        let _serial = crate::private_state::STATE_ROOT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let root =
+            std::env::temp_dir().join(format!("flr-cache-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        crate::private_state::set_state_root_override(root.clone());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (service, _definition) = fixture_service(Arc::clone(&calls));
+        let discovery = load_connector_discovery("fixture").unwrap();
+        let cache = DiscoveryCache::new("fixture", discovery);
+        assert_eq!(
+            cache.get().ok().map(|snapshot| snapshot.endpoint),
+            load_connector_discovery("fixture")
+                .ok()
+                .map(|snapshot| snapshot.endpoint),
+            "the clean snapshot serves the frame"
+        );
+
+        // The generation ends and unpublishes: the next refresh must fail,
+        // and no frame may see the snapshot it superseded.
+        drop(service);
+        cache.invalidate();
+        assert!(
+            cache.get().is_err(),
+            "nothing is published, so the refresh fails"
+        );
+        assert!(
+            cache.get().is_err(),
+            "the failed refresh must not restore the old snapshot"
+        );
+
         crate::private_state::clear_state_root_override();
         std::fs::remove_dir_all(&root).unwrap();
     }
