@@ -1491,15 +1491,21 @@ pub(crate) enum EndpointContract {
 /// old to carry a key, the admission pair — the bearer gate's 401
 /// behind the exact-Host gate's 400 — is only a compatibility signal,
 /// and ownership needs the endpoint to discriminate the document's own
-/// bearer from a stranger's. Everything the probe cannot tie — an
-/// unanswered or inconclusive reply, a proof for another generation's
-/// key, an endpoint that cannot be resolved at all — is
-/// `Indeterminate`, so a squatter that reused a dead generation's port
-/// can never mint an upgrade verdict.
+/// bearer from a stranger's. `holder` is ownership evidence independent
+/// of anything the probed listener says — the OS service lease in
+/// lifecycle, bound to a live generation — and it must hold before any
+/// document credential is sent: a port an exited generation abandoned
+/// to a squatter answers the unauthenticated pair just as well, so the
+/// legacy arm never hands a bearer to a peer the lease does not hold.
+/// Everything the probe cannot tie — an unanswered or inconclusive
+/// reply, a proof for another generation's key, an endpoint that
+/// cannot be resolved at all — is `Indeterminate`, so a squatter that
+/// reused a dead generation's port can never mint an upgrade verdict.
 pub(crate) fn endpoint_contract(
     endpoint: &str,
     peer_key: Option<&str>,
     bearers: &[&str],
+    holder: &dyn Fn() -> bool,
 ) -> EndpointContract {
     let Some(port) = control_port(endpoint) else {
         return EndpointContract::Indeterminate;
@@ -1552,10 +1558,16 @@ pub(crate) fn endpoint_contract(
         // reaches its bearer gate only after the exact-Host gate, so the
         // challenge earns a 401 while a wrong-Host request earns a 400.
         // That ordered pair says the endpoint is a compatible boundary —
-        // never that it published this document. Ownership needs the
-        // document's own credential material: the endpoint must admit
-        // one of the document's bearers and refuse a stranger's.
-        401 if foreign_host_gate(port) && foreign_document_bearer(port, bearers) => {
+        // never that it published this document, so nothing a caller
+        // owns may cross until evidence the endpoint cannot forge says
+        // a live generation holds the state root. Only then does the
+        // document's own credential material finish the tie: the
+        // endpoint must admit one of the document's bearers and refuse
+        // a stranger's.
+        401 if holder()
+            && foreign_host_gate(port)
+            && foreign_document_bearer(port, bearers, holder) =>
+        {
             EndpointContract::Owned
         }
         _ => EndpointContract::Indeterminate,
@@ -1566,29 +1578,56 @@ pub(crate) fn endpoint_contract(
 /// caller credential the rejected document published and refuses a
 /// stranger's — the discrimination only the document's publisher can
 /// make. The status pair alone shows compatibility; this exchange is
-/// what ties the endpoint to the document. Bearers arrive over an
-/// untrusted document, so each is checked for header-safe bytes before
-/// it is written into a request line.
-fn foreign_document_bearer(port: u16, bearers: &[&str]) -> bool {
+/// what ties the endpoint to the document. No credential crosses on
+/// the endpoint's own say-so: the `holder` evidence must place a live
+/// generation on the service lease before every bearer leaves, so a
+/// peer nobody owns is never handed the document's secret. Admission
+/// is the contract's exact health answer — a routing, parsing or
+/// service error is not proof the bearer was recognized — and the
+/// negative control stands in the admitted bearer's own format, so a
+/// gate that discriminates credential shape rather than knowledge
+/// cannot fake the refusal that ties the endpoint to the document.
+/// Bearers arrive over an untrusted document, so each is checked for
+/// header-safe bytes before it is written into a request line.
+fn foreign_document_bearer(port: u16, bearers: &[&str], holder: &dyn Fn() -> bool) -> bool {
     let admitted = bearers
         .iter()
         .filter(|bearer| valid_header_value(bearer))
-        .any(|bearer| {
+        .find(|bearer| {
+            holder() && {
+                let request = format!(
+                    "GET /health HTTP/1.1\r\nhost: 127.0.0.1:{port}\r\nauthorization: Bearer {bearer}\r\nconnection: close\r\n\r\n"
+                );
+                control_exchange(port, &request, Some(PEER_PROOF_TIMEOUT))
+                    .is_some_and(|(status, _)| status == 204)
+            }
+        });
+    let Some(bearer) = admitted else {
+        return false;
+    };
+    // A same-shape credential the document never published: every byte
+    // keeps the admitted bearer's class and length while never keeping
+    // its value, so only a refusal on knowledge — not on form — can
+    // answer this control correctly.
+    let stranger: String = bearer
+        .bytes()
+        .map(|byte| match byte {
+            b'0'..=b'9' => b'0' + (byte - b'0' + 1) % 10,
+            b'a'..=b'z' => b'a' + (byte - b'a' + 1) % 26,
+            b'A'..=b'Z' => b'A' + (byte - b'A' + 1) % 26,
+            b'~' => b'!',
+            _ => b'~',
+        })
+        .map(char::from)
+        .collect();
+    holder()
+        && {
             let request = format!(
-                "GET /health HTTP/1.1\r\nhost: 127.0.0.1:{port}\r\nauthorization: Bearer {bearer}\r\nconnection: close\r\n\r\n"
+                "GET /health HTTP/1.1\r\nhost: 127.0.0.1:{port}\r\nauthorization: Bearer {stranger}\r\nconnection: close\r\n\r\n"
             );
             control_exchange(port, &request, Some(PEER_PROOF_TIMEOUT))
-                .is_some_and(|(status, _)| status != 401)
-        });
-    if !admitted {
-        return false;
-    }
-    let stranger = uuid::Uuid::new_v4().simple().to_string();
-    let request = format!(
-        "GET /health HTTP/1.1\r\nhost: 127.0.0.1:{port}\r\nauthorization: Bearer {stranger}\r\nconnection: close\r\n\r\n"
-    );
-    control_exchange(port, &request, Some(PEER_PROOF_TIMEOUT))
-        .is_some_and(|(status, _)| status == 401)
+                .is_some_and(|(status, _)| status == 401)
+        }
 }
 
 /// The Host-gate arm of the pre-proof admission signature: a request
