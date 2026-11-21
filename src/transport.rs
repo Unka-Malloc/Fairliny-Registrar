@@ -1458,6 +1458,63 @@ pub(crate) fn prove_service_generation(endpoint: &str, peer_key: &str) -> bool {
         .is_some_and(|proof| constant_time_eq(proof.trim(), &peer_proof(peer_key, &challenge)))
 }
 
+/// The contract a loopback endpoint answers with, for classifying a
+/// discovery document this binary cannot admit.
+pub(crate) enum EndpointContract {
+    /// Nothing listens on the named port — the document's publisher is
+    /// gone and the document is a stale leftover.
+    Dead,
+    /// The endpoint answers this contract's peer challenge with a
+    /// well-formed proof — the live holder speaks this contract, so the
+    /// inadmissible document is a predecessor's leftover the holder will
+    /// replace with its own publication.
+    Ours,
+    /// Something answers but not this contract's proof, or the endpoint
+    /// cannot be resolved to a probe at all — the live holder is a
+    /// generation this binary cannot admit.
+    Foreign,
+}
+
+/// Classify the endpoint an inadmissible discovery document names. The
+/// challenge goes out with no expectation beyond the answer's shape —
+/// the peer key needed to verify a proof is exactly what a foreign
+/// document does not carry — so a well-formed proof marks this contract
+/// and anything else is foreign. A document that cannot even name a
+/// probe resolves `Foreign`: the conservative verdict keeps a live
+/// unverifiable holder out of the stale-cleanup path.
+pub(crate) fn endpoint_contract(endpoint: &str) -> EndpointContract {
+    let Some(port) = control_port(endpoint) else {
+        return EndpointContract::Foreign;
+    };
+    let Some(mut connection) = BareConnection::connect(port, PEER_PROOF_TIMEOUT) else {
+        return EndpointContract::Dead;
+    };
+    let challenge = uuid::Uuid::new_v4().simple().to_string();
+    let request = format!(
+        "GET /control/peer HTTP/1.1\r\nhost: 127.0.0.1:{port}\r\nx-flr-peer-challenge: {challenge}\r\nconnection: close\r\n\r\n"
+    );
+    if connection
+        .send(request.as_bytes(), Some(PEER_PROOF_TIMEOUT))
+        .is_err()
+    {
+        return EndpointContract::Foreign;
+    }
+    match connection.reply(
+        Some(Instant::now() + PEER_PROOF_TIMEOUT),
+        None,
+        MAX_HTTP_HEADER_BYTES,
+    ) {
+        ReplyRead::Reply(reply)
+            if reply.status == 200
+                && std::str::from_utf8(reply.body.trim_ascii())
+                    .is_ok_and(|proof| lowercase_hex(proof, 64)) =>
+        {
+            EndpointContract::Ours
+        }
+        _ => EndpointContract::Foreign,
+    }
+}
+
 fn constant_time_eq(left: &str, right: &str) -> bool {
     if left.len() != right.len() {
         return false;

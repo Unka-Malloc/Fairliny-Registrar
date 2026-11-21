@@ -117,10 +117,65 @@ fn foreign_discovery_published() -> bool {
     }
 }
 
+/// Whether an inadmissible discovery document belongs to the live lease
+/// holder — the only shape in which it earns the upgrade verdict. The
+/// file alone cannot say so: a crashed generation leaves the same
+/// inadmissible document behind that a live previous-contract holder
+/// publishes, while a compatible successor that already owns the lease
+/// simply has not published its own document yet. The tie is the
+/// document's own endpoint: dead, or answering this contract's peer
+/// proof, the holder is not the publisher and the document is merely
+/// stale. Anything the probe cannot classify keeps the conservative
+/// verdict — a live holder that never republishes must not degrade back
+/// into a wait.
+fn foreign_holder_live() -> bool {
+    let Ok(path) = transport::discovery_path_read_only() else {
+        return false;
+    };
+    let Ok(Some(text)) = private_state::read_existing_private_text_bounded(&path, 16 * 1024) else {
+        return false;
+    };
+    if serde_json::from_str::<transport::DiscoveryDocument>(&text)
+        .ok()
+        .is_some_and(|document| transport::valid_discovery_document(&document))
+    {
+        return false;
+    }
+    let endpoint = serde_json::from_str::<Value>(&text)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("endpoint")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .unwrap_or_default();
+    matches!(
+        transport::endpoint_contract(&endpoint),
+        transport::EndpointContract::Foreign
+    )
+}
+
 /// Reclaim a document this binary cannot admit once the lease is
 /// demonstrably free — the same stale-publication cleanup a readable
-/// document earns, keyed on inadmissibility rather than generation.
+/// document earns, keyed on inadmissibility rather than generation. The
+/// lease stays held across classification and deletion: a replacement
+/// publishing between a lock-free check and the removal would otherwise
+/// lose its fresh document to stale cleanup.
 fn clean_stale_foreign_discovery() {
+    let Ok(root) = private_state::state_root_read_only() else {
+        return;
+    };
+    let Ok(lease) = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(root.join("service.lock"))
+    else {
+        return;
+    };
+    if lease.try_lock_exclusive().is_err() {
+        return;
+    }
     if foreign_discovery_published()
         && let Ok(path) = transport::discovery_path_read_only()
     {
@@ -212,8 +267,11 @@ fn start(config: &Path) -> Result<Value> {
     // A holder whose discovery this binary cannot admit will never
     // publish a readable document — and a spawned child could never take
     // its lease either — so the upgrade verdict surfaces now instead of
-    // waiting on a republish that cannot come.
-    if service_lease_held() && foreign_discovery_published() {
+    // waiting on a republish that cannot come. The verdict is tied to
+    // the holder: a stale document a crashed generation left behind under
+    // a compatible holder that has not published yet is the startup
+    // window, not a foreign peer.
+    if service_lease_held() && foreign_holder_live() {
         return Err(peer_upgrade_error());
     }
     let executable = env::current_exe().map_err(|_| anyhow!("mcp_binary_unavailable"))?;
@@ -237,7 +295,7 @@ fn start(config: &Path) -> Result<Value> {
             if !service_lease_held() {
                 return Err(anyhow!("mcp_start_failed"));
             }
-            if foreign_discovery_published() {
+            if foreign_holder_live() {
                 return Err(peer_upgrade_error());
             }
         }
@@ -279,13 +337,16 @@ fn stop() -> Result<Value> {
             // starting and before it publishes discovery. Keep waiting for
             // the owned generation to become addressable or to exit —
             // unless the published document is one this binary cannot
-            // admit: a holder on the previous contract never republishes,
-            // so the upgrade verdict is the only resolution.
+            // admit and the live holder answers for it: a holder on the
+            // previous contract never republishes, so the upgrade verdict
+            // is the only resolution. A stale foreign document under a
+            // compatible holder is the same startup window — the holder's
+            // own publication replaces it.
             None if !service_lease_held() => {
                 clean_stale_foreign_discovery();
                 return Ok(status());
             }
-            None if foreign_discovery_published() => return Err(peer_upgrade_error()),
+            None if foreign_holder_live() => return Err(peer_upgrade_error()),
             None => thread::sleep(Duration::from_millis(25)),
         }
     };
@@ -1327,14 +1388,18 @@ mod tests {
     /// definitive verdict, not a wait: the holder never republishes a
     /// document this binary can admit, so stop must surface the upgrade
     /// direction instead of waiting for the old generation to exit or
-    /// republish — the hang the upgrade path hit.
+    /// republish — the hang the upgrade path hit. The verdict is tied to
+    /// the holder through the document's own endpoint: the fixture
+    /// stands in for the live previous-contract listener by accepting
+    /// connections it never answers on this contract.
     #[test]
     fn a_pre_upgrade_document_fails_stop_with_direction() {
         let _serial = private_state::STATE_ROOT_TEST_LOCK
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         let root = state_root("stop-foreign");
-        publish_legacy(&root, 9);
+        let (port, _accepts, halt, server) = silent_squatter();
+        publish_legacy(&root, port);
         let lease = hold_lease(&root);
 
         let outcome = thread::spawn(stop);
@@ -1358,6 +1423,176 @@ mod tests {
         );
 
         drop(lease);
+        halt.store(true, Ordering::SeqCst);
+        server.join().expect("fixture server");
+        private_state::clear_state_root_override();
+        fs::remove_dir_all(&root).expect("cleanup");
+    }
+
+    /// A stale previous-contract document under a live compatible holder
+    /// is the pre-publication handoff, not an upgrade verdict: a crashed
+    /// legacy generation can leave its discovery behind while the
+    /// replacement that already owns the lease has not published yet.
+    /// Stop must wait out that window and pin the document the holder
+    /// proves — the verdict belongs only to a document the live holder
+    /// itself answers for.
+    #[test]
+    fn a_stale_foreign_document_yields_to_the_starting_holder() {
+        let _serial = private_state::STATE_ROOT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let root = state_root("stop-foreign-handoff");
+        // The crashed generation's document: its endpoint answers
+        // nothing — the listener died with the process.
+        let dead_port = {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+            let port = listener.local_addr().expect("address").port();
+            drop(listener);
+            port
+        };
+        publish_legacy(&root, dead_port);
+        // The compatible replacement already holds the state-root lease
+        // but has not published yet — the handoff window that must not
+        // be read as a foreign holder.
+        let lease = hold_lease(&root);
+
+        let outcome = thread::spawn(stop);
+        thread::sleep(Duration::from_millis(300));
+        assert!(
+            !outcome.is_finished(),
+            "a stale foreign document under a starting holder must not be an upgrade verdict"
+        );
+
+        // The holder publishes its own generation; stop must pin and
+        // stop it rather than verdict on the leftover document.
+        let peer_key = "c".repeat(64);
+        let (port_b, stops_b, halt_b, server_b) = proving_service(&peer_key, "202 Accepted");
+        let mut live = fixture_document(port_b);
+        live.generation = "b".repeat(32);
+        publish(&root, &live);
+
+        for _ in 0..400 {
+            if stops_b.load(Ordering::SeqCst) > 0 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert_eq!(
+            stops_b.load(Ordering::SeqCst),
+            1,
+            "stop pins and stops the live holder once it publishes"
+        );
+        drop(lease);
+        for _ in 0..400 {
+            if outcome.is_finished() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            outcome.is_finished(),
+            "stop completes once the proven holder exits"
+        );
+        let value = outcome
+            .join()
+            .expect("stop thread")
+            .expect("stop resolves on the live generation");
+        assert_eq!(value["state"], "stopped");
+
+        halt_b.store(true, Ordering::SeqCst);
+        server_b.join().expect("fixture server");
+        private_state::clear_state_root_override();
+        fs::remove_dir_all(&root).expect("cleanup");
+    }
+
+    /// The verdict's tie to the holder: an inadmissible document is live
+    /// only while its own endpoint answers in a contract this binary
+    /// cannot prove. A dead endpoint — or one answering this contract's
+    /// peer proof — marks the document a stale leftover the current
+    /// holder will replace; a listener that cannot disprove the foreign
+    /// holder keeps the conservative verdict.
+    #[test]
+    fn a_foreign_document_is_live_only_through_its_own_endpoint() {
+        let _serial = private_state::STATE_ROOT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let root = state_root("foreign-tie");
+        let dead_port = {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+            let port = listener.local_addr().expect("address").port();
+            drop(listener);
+            port
+        };
+        publish_legacy(&root, dead_port);
+        assert!(
+            !foreign_holder_live(),
+            "a dead endpoint marks the document a stale leftover"
+        );
+
+        // The endpoint answers this contract's peer proof: a compatible
+        // holder already serving but not yet republished.
+        let (port, _stops, halt, server) = proving_service(&"c".repeat(64), "202 Accepted");
+        publish_legacy(&root, port);
+        assert!(
+            !foreign_holder_live(),
+            "an endpoint proving this contract is a starting holder, not a foreign one"
+        );
+
+        // A listener that accepts but never answers cannot disprove the
+        // foreign holder — the conservative verdict stands.
+        let (squat_port, _accepts, halt_squat, server_squat) = silent_squatter();
+        publish_legacy(&root, squat_port);
+        assert!(
+            foreign_holder_live(),
+            "an unproven listener keeps the foreign verdict"
+        );
+
+        halt.store(true, Ordering::SeqCst);
+        halt_squat.store(true, Ordering::SeqCst);
+        server.join().expect("fixture server");
+        server_squat.join().expect("fixture server");
+        private_state::clear_state_root_override();
+        fs::remove_dir_all(&root).expect("cleanup");
+    }
+
+    /// Stale-foreign cleanup holds the lease across classification and
+    /// removal: a replacement that already owns the state root must not
+    /// lose its publication — or its pre-publication window — to a
+    /// cleaner that released the lock before unlinking.
+    #[test]
+    fn a_held_lease_protects_discovery_from_stale_cleanup() {
+        let _serial = private_state::STATE_ROOT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let root = state_root("stale-clean-lease");
+        let discovery = root.join("discovery.json");
+        publish_legacy(&root, 9);
+
+        // The replacement holds the lease but has not published yet:
+        // cleanup must not touch the leftover document.
+        let lease = hold_lease(&root);
+        clean_stale_foreign_discovery();
+        assert!(
+            discovery.exists(),
+            "cleanup must not unlink anything while a holder owns the lease"
+        );
+        drop(lease);
+
+        // Lease free, the same inadmissible document is ordinary stale
+        // discovery and is reclaimed.
+        clean_stale_foreign_discovery();
+        assert!(
+            !discovery.exists(),
+            "a holderless foreign document is reclaimed"
+        );
+
+        // An admissible document is never this cleaner's to remove: the
+        // classification is re-read under the held lease, so a
+        // publication that lands before the delete survives.
+        publish(&root, &fixture_document(9));
+        clean_stale_foreign_discovery();
+        assert!(discovery.exists(), "an admissible publication is untouched");
+
         private_state::clear_state_root_override();
         fs::remove_dir_all(&root).expect("cleanup");
     }
