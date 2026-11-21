@@ -245,11 +245,16 @@ fn stop() -> Result<Value> {
         // The control token crosses only the connection the generation
         // proved itself on — the bound exchange re-proves on its own
         // socket, so a peer that inherited an abandoned port never sees
-        // the credential. While the reply waits, the lease watch is the
-        // generation-loss oracle: the moment the holder is definitively
-        // gone the exchange unblocks instead of hanging on a socket a
-        // squatter could keep open forever.
-        match transport::bound_control_stop(&document, &|| !service_lease_held()) {
+        // the credential. While the reply waits, the watch is the
+        // generation-loss oracle: the lease alone cannot see a successor
+        // that already holds it, so the pinned generation's publication
+        // leaving the state root ends the wait just as definitively —
+        // the pending stop completes here and is never redirected at the
+        // successor.
+        let pinned_generation = document.generation.clone();
+        match transport::bound_control_stop(&document, &|| {
+            !service_lease_held() || current().is_none_or(|now| now.generation != pinned_generation)
+        }) {
             transport::BoundControl::Answered(202) => break,
             // The proven peer refused the credential. That refusal is
             // final the moment the generation is confirmed unmoved — a
@@ -278,6 +283,14 @@ fn stop() -> Result<Value> {
                     _ => thread::sleep(Duration::from_millis(25)),
                 }
             }
+            // The proven peer could not hold its connection for the stop:
+            // an older generation speaking the same proof. It answered a
+            // fresh challenge, so the verdict is genuinely that peer's —
+            // an explicit upgrade requirement, never a silent retry on a
+            // socket that never proved itself.
+            transport::BoundControl::PeerUpgrade => {
+                return Err(anyhow!("mcp_stop_peer_upgrade"));
+            }
             // Any other outcome — a dead transport, a refused status, or
             // the watch reporting the generation definitively lost — is
             // not evidence the generation exited cleanly: the proven peer
@@ -305,6 +318,19 @@ fn stop() -> Result<Value> {
         }
         thread::sleep(Duration::from_millis(25));
     }
+    // The serving generation removes its discovery before it releases the
+    // lease, so discovery disappearing is not yet the end of the
+    // generation: a caller that replaces the service here can spawn a
+    // child that loses the lease to the still-draining holder and reports
+    // mcp_start_failed. The stop completes once the pinned holder's lease
+    // ends — or a successor's own publication, which already proves the
+    // lease changed hands.
+    while service_lease_held()
+        && current().is_none_or(|value| value.generation == document.generation)
+    {
+        thread::sleep(Duration::from_millis(25));
+    }
+    clean_stale_generation(&document.generation);
     Ok(json!({"service":"flr","state":"stopped"}))
 }
 
@@ -1154,6 +1180,67 @@ mod tests {
 
         halt_b.store(true, Ordering::SeqCst);
         server_b.join().expect("fixture server");
+        private_state::clear_state_root_override();
+        fs::remove_dir_all(&root).expect("cleanup");
+    }
+
+    /// The acknowledged generation unpublishes discovery before it
+    /// releases the state-root lease, so an empty root is not yet a clean
+    /// handoff: a replacement spawned in that window would lose the lease
+    /// to the still-draining holder. Stop holds until the pinned holder's
+    /// lease ends, not merely until its discovery leaves.
+    #[test]
+    fn a_stopped_generation_is_done_only_when_its_lease_ends() {
+        let _serial = private_state::STATE_ROOT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let root = state_root("stop-lease-end");
+        let peer_key = "c".repeat(64);
+        let (port, stops, halt, server) = proving_service(&peer_key, "202 Accepted");
+        publish(&root, &fixture_document(port));
+        let lease = hold_lease(&root);
+
+        let outcome = thread::spawn(stop);
+        for _ in 0..400 {
+            if stops.load(Ordering::SeqCst) > 0 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert_eq!(
+            stops.load(Ordering::SeqCst),
+            1,
+            "the proven peer acknowledged the stop"
+        );
+
+        // The serving generation's real exit order: discovery leaves
+        // first, the lease follows once the process finishes draining.
+        fs::remove_file(root.join("discovery.json")).expect("unpublish");
+        thread::sleep(Duration::from_millis(300));
+        assert!(
+            !outcome.is_finished(),
+            "discovery gone is not enough — the pinned lease still holds"
+        );
+
+        drop(lease);
+        for _ in 0..400 {
+            if outcome.is_finished() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            outcome.is_finished(),
+            "stop completes once the pinned holder's lease ends"
+        );
+        let value = outcome
+            .join()
+            .expect("stop thread")
+            .expect("stop resolves on the lease release");
+        assert_eq!(value["state"], "stopped");
+
+        halt.store(true, Ordering::SeqCst);
+        server.join().expect("fixture server");
         private_state::clear_state_root_override();
         fs::remove_dir_all(&root).expect("cleanup");
     }

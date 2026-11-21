@@ -1185,7 +1185,13 @@ fn bearer_auth_fails_closed_on_every_loopback_route() {
         initialize_body,
     );
     assert_eq!(status, 404, "an authenticated unknown path is a 404");
-    let (status, _) = raw_request("DELETE", address, "/mcp", &[host, authorization, session_header], "");
+    let (status, _) = raw_request(
+        "DELETE",
+        address,
+        "/mcp",
+        &[host, authorization, session_header, revision],
+        "",
+    );
     assert_eq!(status, 404, "an authenticated close reaches the route");
 
     // Bearer credentials are per-generation: a restart mints fresh tokens,

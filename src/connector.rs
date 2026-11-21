@@ -291,7 +291,7 @@ fn run(args: &[String]) -> Result<(), ()> {
     if let Ok(guard) = session.lock()
         && let Some(session_id) = guard.id.as_deref()
     {
-        let _ = connector_close_session(&discovery, session_id);
+        let _ = connector_close_session(&discovery, session_id, &guard.protocol_revision);
     }
     result
 }
@@ -602,11 +602,16 @@ fn forward<W: Write>(
                 // Every refused exchange resyncs discovery: a proof failure
                 // means the snapshot named the wrong generation, and a
                 // refused connection is the same signal an observer error
-                // would have been. `StalePeer` sent nothing at all, so its
-                // verdict is the clearly-not-executed one; anything after
-                // the request may have left is ambiguous.
+                // would have been. `StalePeer` and `PeerUpgrade` sent
+                // nothing at all — the proven connection never carried the
+                // request — so their verdict is the clearly-not-executed
+                // one; anything after the request may have left is
+                // ambiguous.
                 cache.invalidate();
-                let uncertain = error != ConnectorExchangeError::StalePeer;
+                let uncertain = !matches!(
+                    error,
+                    ConnectorExchangeError::StalePeer | ConnectorExchangeError::PeerUpgrade
+                );
                 module_unavailable(&message, writer, discovery, uncertain)?;
                 return Ok(attempt_session);
             }

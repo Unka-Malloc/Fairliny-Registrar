@@ -298,7 +298,11 @@ impl HttpService {
         let session = session.filter(|session| !session.is_empty());
         if status != 200 {
             if let Some(session) = session.as_deref() {
-                let _ = connector_close_session(&self.probe_identity, session);
+                let _ = connector_close_session(
+                    &self.probe_identity,
+                    session,
+                    definition.protocol_revision,
+                );
             }
             return false;
         }
@@ -359,7 +363,9 @@ impl HttpService {
                     == Some(expected.as_slice())
             })
         })();
-        let closed = connector_close_session(&self.probe_identity, &session).is_ok();
+        let closed =
+            connector_close_session(&self.probe_identity, &session, definition.protocol_revision)
+                .is_ok();
         healthy && closed
     }
 }
@@ -804,19 +810,39 @@ fn dispatch_authenticated(
         return write_http(stream, 204, &[], b"");
     }
     if request.method == "DELETE" && request.path == "/mcp" {
+        // Session close is a session-bound request: it carries the
+        // session id and the revision negotiated for that session, under
+        // the same admission the POST path enforces — a present revision
+        // must be served, and it must be the session's own.
         let Some(session_id) = request.headers.get("mcp-session-id") else {
             return write_http(stream, 400, &[], b"");
         };
+        let Some(revision) = request.headers.get("mcp-protocol-version") else {
+            return write_http(stream, 400, &[], b"");
+        };
+        if !service
+            .engine
+            .definition()
+            .supports_protocol_revision(revision)
+        {
+            return write_http(stream, 400, &[], b"");
+        }
         let mut sessions = service
             .sessions
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         reap_idle_sessions(&mut sessions, Instant::now(), service.session_idle_ttl());
-        let removed = sessions
+        let Some(stored) = sessions
             .get(session_id)
-            .is_some_and(|session| session.provider == *provider)
-            && sessions.remove(session_id).is_some();
-        return write_http(stream, if removed { 204 } else { 404 }, &[], b"");
+            .filter(|session| session.provider == *provider)
+        else {
+            return write_http(stream, 404, &[], b"");
+        };
+        if stored.state.protocol_revision() != Some(revision.as_str()) {
+            return write_http(stream, 400, &[], b"");
+        }
+        sessions.remove(session_id);
+        return write_http(stream, 204, &[], b"");
     }
     if request.method != "POST" || request.path != "/mcp" {
         return write_http(stream, 404, &[], b"");
@@ -1316,7 +1342,12 @@ impl BareConnection {
     /// Pull more bytes into `received`. Each read's own bound is the
     /// tighter of the remaining exchange deadline and the cancel-watch
     /// poll — a woken wait re-checks its predicates rather than expiring.
+    /// The watch is also re-evaluated on every pass, so bytes trickling
+    /// in faster than the poll cannot starve a definitive loss.
     fn fill(&mut self, deadline: Option<Instant>, cancel: Option<&dyn Fn() -> bool>) -> Fill {
+        if cancel.is_some_and(|cancel| cancel()) {
+            return Fill::Cancelled;
+        }
         let mut step = cancel.map(|_| CANCEL_WATCH_POLL);
         if let Some(deadline) = deadline {
             let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
@@ -1454,9 +1485,10 @@ enum ProvenChannel {
     /// was proven for rides this same socket, so the credential never
     /// crosses a connection the proof did not pin.
     Bound(BareConnection),
-    /// The peer proved the generation but closed its connection — a peer
-    /// without keep-alive still gets the follow-up on a fresh socket,
-    /// the exchange it has always spoken.
+    /// The peer proved the generation but closed its connection — an
+    /// older implementation that cannot bind the follow-up to the proof.
+    /// Nothing was sent; callers surface an explicit upgrade error and
+    /// never reconnect, because a fresh socket never proved its peer.
     Closed,
     /// No proof: a stale peer or a dead transport. Nothing may be sent.
     Unproven,
@@ -1516,6 +1548,11 @@ pub(crate) enum BoundControl {
     /// The generation was definitively lost while its answer was still
     /// pending — the watch ended a wait the peer was entitled to keep.
     Lost,
+    /// The generation proved itself but could not hold its connection
+    /// for the follow-up — an older implementation speaking the same
+    /// proof. Nothing was sent; the verdict is an upgrade requirement,
+    /// not a transient refusal worth retrying.
+    PeerUpgrade,
 }
 
 /// The lifecycle's bound stop: prove the generation, then send the
@@ -1534,10 +1571,7 @@ pub(crate) fn bound_control_stop(
     };
     let mut connection = match prove_channel(port, &document.peer_key, Duration::from_secs(2)) {
         ProvenChannel::Bound(connection) => connection,
-        ProvenChannel::Closed => match BareConnection::connect(port, Duration::from_secs(2)) {
-            Some(connection) => connection,
-            None => return BoundControl::Failed,
-        },
+        ProvenChannel::Closed => return BoundControl::PeerUpgrade,
         ProvenChannel::Unproven => return BoundControl::Failed,
     };
     let request = format!(
@@ -1740,8 +1774,26 @@ struct ExchangeDeadline {
 /// the request, so nothing was sent and nothing may have executed.
 enum ExchangeFailure {
     StalePeer,
+    /// The peer proved the generation but closed the proven connection —
+    /// an older implementation that cannot bind the follow-up to the
+    /// proof. Nothing was sent; retrying cannot help, the peer must be
+    /// upgraded.
+    PeerUpgrade,
     Transport,
     ResponseTooLarge,
+}
+
+/// Insert a header into the single-value list the bare writer emits:
+/// naming one already present replaces its value — the `Request::set`
+/// semantics the HTTP client this transport replaced gave, so a declared
+/// context mapping can never double a header line the closed parser
+/// refuses.
+fn set_request_header(headers: &mut Vec<(String, String)>, name: &str, value: String) {
+    if let Some(existing) = headers.iter_mut().find(|(held, _)| held == name) {
+        existing.1 = value;
+    } else {
+        headers.push((name.to_owned(), value));
+    }
 }
 
 /// The one client-side wire contract, shared by the connector and the
@@ -1773,43 +1825,56 @@ fn exchange(
     // Prove the generation on the very connection the request then rides:
     // the bearer and payload cross only a socket this proof pinned. A
     // peer that proved but closed — an older generation without
-    // keep-alive — still gets the request on a fresh socket, the exchange
-    // it has always spoken.
+    // keep-alive — gets nothing on a fresh socket: a connection that
+    // never proved its peer must never carry the credential, so the
+    // caller hears an explicit upgrade requirement instead.
     let mut connection = match prove_channel(port, &discovery.peer_key, deadline.connect) {
         ProvenChannel::Bound(connection) => connection,
-        ProvenChannel::Closed => match BareConnection::connect(port, deadline.connect) {
-            Some(connection) => connection,
-            None => return Err(ExchangeFailure::Transport),
-        },
+        ProvenChannel::Closed => return Err(ExchangeFailure::PeerUpgrade),
         ProvenChannel::Unproven => return Err(ExchangeFailure::StalePeer),
     };
-    let mut request = format!(
-        "POST /mcp HTTP/1.1\r\nhost: 127.0.0.1:{port}\r\nauthorization: Bearer {}\r\ncontent-type: application/json\r\naccept: application/json\r\nmcp-protocol-version: {protocol_revision}\r\n",
-        discovery.bearer_token
-    )
-    .into_bytes();
-    // Forward each declared context field whose environment variable is set:
-    // the mapping arrives inside the published discovery document, so the
-    // connector never carries its own copy.
+    // The bare writer speaks exactly the lines it is given, so the request
+    // is assembled as a single-value header list: a context field naming
+    // a header the exchange already carries replaces the default — the
+    // `Request::set` semantics the client this transport replaced gave —
+    // instead of doubling a line the closed parser refuses. Framing
+    // fields are written last so the computed length and the close
+    // discipline are always the transport's own values.
+    let mut headers: Vec<(String, String)> = vec![
+        ("host".to_owned(), format!("127.0.0.1:{port}")),
+        (
+            "authorization".to_owned(),
+            format!("Bearer {}", discovery.bearer_token),
+        ),
+        ("content-type".to_owned(), "application/json".to_owned()),
+        ("accept".to_owned(), "application/json".to_owned()),
+        (
+            "mcp-protocol-version".to_owned(),
+            protocol_revision.to_owned(),
+        ),
+    ];
+    // Forward each declared context field whose environment variable is
+    // set: the mapping arrives inside the published discovery document,
+    // so the connector never carries its own copy.
     if forward_context {
         for field in &discovery.context_headers {
             if let Ok(value) = std::env::var(&field.env)
                 && valid_context_header(&value)
             {
-                request.extend_from_slice(format!("{}: {value}\r\n", field.header).as_bytes());
+                set_request_header(&mut headers, &field.header, value);
             }
         }
     }
     if let Some(session_id) = session_id {
-        request.extend_from_slice(format!("mcp-session-id: {session_id}\r\n").as_bytes());
+        set_request_header(&mut headers, "mcp-session-id", session_id.to_owned());
     }
-    request.extend_from_slice(
-        format!(
-            "content-length: {}\r\nconnection: close\r\n\r\n",
-            body.len()
-        )
-        .as_bytes(),
-    );
+    set_request_header(&mut headers, "content-length", body.len().to_string());
+    set_request_header(&mut headers, "connection", "close".to_owned());
+    let mut request = "POST /mcp HTTP/1.1\r\n".to_owned().into_bytes();
+    for (name, value) in &headers {
+        request.extend_from_slice(format!("{name}: {value}\r\n").as_bytes());
+    }
+    request.extend_from_slice(b"\r\n");
     request.extend_from_slice(body);
     if connection.send(&request, deadline.write).is_err() {
         return Err(ExchangeFailure::Transport);
@@ -1837,6 +1902,12 @@ pub enum ConnectorExchangeError {
     /// request provably did not execute — the connector may re-present it
     /// against a fresh generation.
     StalePeer,
+    /// The peer proved the generation but closed the proven connection —
+    /// an older implementation that cannot bind the follow-up to the
+    /// proof. Nothing was sent either; re-presenting cannot help because
+    /// the live peer itself refuses the bound channel, so the verdict is
+    /// an explicit upgrade requirement.
+    PeerUpgrade,
     /// Delivery of a request that left the boundary could not be confirmed:
     /// it may have executed.
     Transport,
@@ -1848,6 +1919,7 @@ impl ConnectorExchangeError {
     pub const fn code(&self) -> &'static str {
         match self {
             Self::StalePeer => "flr_connector_stale_peer",
+            Self::PeerUpgrade => "flr_connector_peer_upgrade",
             Self::Transport => "flr_connector_transport_failed",
             Self::ResponseTooLarge => "flr_connector_response_too_large",
         }
@@ -1891,30 +1963,50 @@ pub fn connector_exchange(
     )
     .map_err(|failure| match failure {
         ExchangeFailure::StalePeer => ConnectorExchangeError::StalePeer,
+        ExchangeFailure::PeerUpgrade => ConnectorExchangeError::PeerUpgrade,
         ExchangeFailure::Transport => ConnectorExchangeError::Transport,
         ExchangeFailure::ResponseTooLarge => ConnectorExchangeError::ResponseTooLarge,
     })
 }
 
-pub fn connector_close_session(discovery: &ConnectorDiscovery, session_id: &str) -> Result<()> {
+/// Close a live session over the channel the peer proved itself on. The
+/// session id and the revision negotiated for it are validated before any
+/// connection is attempted, then the DELETE rides the proven socket — a
+/// connection the proof did not pin never carries the bearer. A peer that
+/// proved but closed is an older implementation: the upgrade verdict is
+/// explicit, never a silent retry on an unproven socket.
+pub fn connector_close_session(
+    discovery: &ConnectorDiscovery,
+    session_id: &str,
+    protocol_revision: &str,
+) -> Result<()> {
     let Some(port) = control_port(&discovery.endpoint) else {
         return Err(anyhow!("flr_connector_close_failed"));
     };
-    // The session id is interpolated into a request header verbatim, so
-    // admit only a value that can legally ride one — the check the HTTP
-    // client this transport replaced enforced on its own.
-    if !valid_header_value(session_id) {
+    // Both values are interpolated into request headers verbatim, so
+    // admit only what can legally ride one — the check the HTTP client
+    // this transport replaced enforced on its own.
+    if !valid_header_value(session_id) || !valid_header_value(protocol_revision) {
         return Err(anyhow!("flr_connector_close_failed"));
     }
-    if !prove_service_generation(&discovery.endpoint, &discovery.peer_key) {
-        return Err(anyhow!("flr_connector_close_failed"));
-    }
+    let mut connection = match prove_channel(port, &discovery.peer_key, Duration::from_secs(2)) {
+        ProvenChannel::Bound(connection) => connection,
+        ProvenChannel::Closed => return Err(anyhow!("flr_connector_peer_upgrade")),
+        ProvenChannel::Unproven => return Err(anyhow!("flr_connector_close_failed")),
+    };
     let request = format!(
-        "DELETE /mcp HTTP/1.1\r\nhost: 127.0.0.1:{port}\r\nauthorization: Bearer {}\r\nmcp-session-id: {session_id}\r\nconnection: close\r\n\r\n",
+        "DELETE /mcp HTTP/1.1\r\nhost: 127.0.0.1:{port}\r\nauthorization: Bearer {}\r\nmcp-session-id: {session_id}\r\nmcp-protocol-version: {protocol_revision}\r\nconnection: close\r\n\r\n",
         discovery.bearer_token
     );
-    match control_exchange(port, &request, Some(Duration::from_secs(3))) {
-        Some((204, _)) => Ok(()),
+    if connection.send(request.as_bytes(), None).is_err() {
+        return Err(anyhow!("flr_connector_close_failed"));
+    }
+    match connection.reply(
+        Some(Instant::now() + Duration::from_secs(3)),
+        None,
+        MAX_HTTP_HEADER_BYTES,
+    ) {
+        ReplyRead::Reply(reply) if reply.status == 204 => Ok(()),
         _ => Err(anyhow!("flr_connector_close_failed")),
     }
 }
@@ -1945,6 +2037,7 @@ fn health_exchange(
     .map_err(|failure| {
         anyhow!(match failure {
             ExchangeFailure::StalePeer => "flr_health_stale_peer",
+            ExchangeFailure::PeerUpgrade => "flr_health_peer_upgrade",
             ExchangeFailure::Transport => "flr_health_transport_failed",
             ExchangeFailure::ResponseTooLarge => "flr_health_response_too_large",
         })
@@ -1960,20 +2053,35 @@ fn valid_context_header(value: &str) -> bool {
 }
 
 /// Readiness observes transport only; no tool invocation or backend probe
-/// runs.
+/// runs. The bearer crosses the same socket the proof pinned — a peer
+/// that proved but closed is not ready by this contract either.
 pub fn connector_health(discovery: &ConnectorDiscovery) -> bool {
     let Some(port) = control_port(&discovery.endpoint) else {
         return false;
     };
-    if !prove_service_generation(&discovery.endpoint, &discovery.peer_key) {
+    let ProvenChannel::Bound(mut connection) =
+        prove_channel(port, &discovery.peer_key, Duration::from_secs(2))
+    else {
         return false;
-    }
+    };
     let request = format!(
         "GET /health HTTP/1.1\r\nhost: 127.0.0.1:{port}\r\nauthorization: Bearer {}\r\nconnection: close\r\n\r\n",
         discovery.bearer_token
     );
-    control_exchange(port, &request, Some(Duration::from_secs(2)))
-        .is_some_and(|(status, _)| status == 204)
+    if connection
+        .send(request.as_bytes(), Some(Duration::from_secs(2)))
+        .is_err()
+    {
+        return false;
+    }
+    matches!(
+        connection.reply(
+            Some(Instant::now() + Duration::from_secs(2)),
+            None,
+            MAX_HTTP_HEADER_BYTES
+        ),
+        ReplyRead::Reply(reply) if reply.status == 204
+    )
 }
 
 #[cfg(test)]
@@ -2036,6 +2144,15 @@ mod tests {
     /// One caller, one tool — the smallest dispatcher `HttpService` serves.
     /// The caller-supplied handler decides what the backend does.
     fn fixture_service(handler: InProcessBackend) -> (HttpService, McpServerDefinition) {
+        fixture_service_with_context(handler, Vec::new())
+    }
+
+    /// `fixture_service` publishing the given caller-context fields, the
+    /// way a configured deployment declares them.
+    fn fixture_service_with_context(
+        handler: InProcessBackend,
+        context_fields: Vec<ContextField>,
+    ) -> (HttpService, McpServerDefinition) {
         let dispatcher = Dispatcher::from_registrations(vec![
             Registration::new(
                 "fixture",
@@ -2064,7 +2181,7 @@ mod tests {
             max_message_bytes: crate::application::MAX_MCP_FRAME_BYTES,
         };
         (
-            HttpService::start(dispatcher, definition.clone(), Vec::new()).unwrap(),
+            HttpService::start(dispatcher, definition.clone(), context_fields).unwrap(),
             definition,
         )
     }
@@ -2533,9 +2650,9 @@ mod tests {
         server.join().expect("fixture server");
     }
 
-    /// The close helper interpolates its session id into a request header
-    /// verbatim — a value that could split or smuggle the line is refused
-    /// before any connection is attempted.
+    /// The close helper interpolates its session id and the negotiated
+    /// revision into request headers verbatim — a value that could split
+    /// or smuggle the line is refused before any connection is attempted.
     #[test]
     fn session_close_rejects_an_invalid_header_value() {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
@@ -2568,8 +2685,9 @@ mod tests {
             control_tools: Vec::new(),
             peer_key: "c".repeat(64),
         };
-        assert!(connector_close_session(&discovery, "bad\r\ninjected: yes").is_err());
-        assert!(connector_close_session(&discovery, "with space").is_err());
+        assert!(connector_close_session(&discovery, "bad\r\ninjected: yes", "2025-06-18").is_err());
+        assert!(connector_close_session(&discovery, "with space", "2025-06-18").is_err());
+        assert!(connector_close_session(&discovery, "a-session", "not a revision").is_err());
         assert_eq!(
             accepts.load(Ordering::SeqCst),
             0,
@@ -2577,5 +2695,217 @@ mod tests {
         );
         let _ = release.send(());
         server.join().expect("fixture server");
+    }
+
+    /// A session close rides the proven socket and names the session's
+    /// negotiated revision: the service admits the DELETE only while both
+    /// headers match the live session, so a close under a supported but
+    /// different revision leaves the session alone.
+    #[test]
+    fn session_close_speaks_the_sessions_revision() {
+        let _serial = crate::private_state::STATE_ROOT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let root = fixture_root("session-close");
+        let (service, definition) =
+            fixture_service(InProcessBackend::new(|_| Ok(serde_json::json!({}))));
+        let discovery = load_connector_discovery("fixture").unwrap();
+        let (status, session, _) = exchange_or_retry(
+            &discovery,
+            None,
+            &initialize_body(crate::application::PROTOCOL_REVISION),
+            &definition,
+        );
+        assert_eq!(status, 200);
+        let session = session.expect("initialize mints the session");
+
+        // The revision is admitted and supported but is not the one this
+        // session negotiated: the close is refused and the session stays.
+        assert!(
+            connector_close_session(&discovery, &session, "2025-11-25").is_err(),
+            "a foreign revision must not close the session"
+        );
+        connector_close_session(&discovery, &session, crate::application::PROTOCOL_REVISION)
+            .expect("the session's own revision closes it");
+        assert!(
+            connector_close_session(&discovery, &session, crate::application::PROTOCOL_REVISION)
+                .is_err(),
+            "the closed session is gone"
+        );
+
+        drop(service);
+        crate::private_state::clear_state_root_override();
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A peer that answers the proof but closes its connection can never
+    /// carry the follow-up: every authenticated surface reports the
+    /// explicit upgrade verdict, and not one of them opens a second,
+    /// unproven socket.
+    #[test]
+    fn a_closing_peer_gets_an_explicit_upgrade_verdict() {
+        let peer_key = "c".repeat(64);
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("address").port();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let (release, hold) = std::sync::mpsc::channel::<()>();
+        let server = thread::spawn({
+            let accepts = Arc::clone(&accepts);
+            let peer_key = peer_key.clone();
+            move || {
+                listener.set_nonblocking(true).expect("nonblocking");
+                while hold.try_recv().is_err() {
+                    let Ok((mut stream, _)) = listener.accept() else {
+                        thread::sleep(Duration::from_millis(5));
+                        continue;
+                    };
+                    accepts.fetch_add(1, Ordering::SeqCst);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut head = Vec::new();
+                    let mut buffer = [0_u8; 1024];
+                    while !head.windows(4).any(|window| window == b"\r\n\r\n") {
+                        match stream.read(&mut buffer) {
+                            Ok(0) | Err(_) => break,
+                            Ok(count) => head.extend_from_slice(&buffer[..count]),
+                        }
+                    }
+                    let challenge = String::from_utf8_lossy(&head)
+                        .split("x-flr-peer-challenge: ")
+                        .nth(1)
+                        .and_then(|rest| rest.split("\r\n").next())
+                        .unwrap_or_default()
+                        .to_owned();
+                    let proof = peer_proof(&peer_key, &challenge);
+                    let _ = stream.write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{proof}",
+                            proof.len()
+                        )
+                        .as_bytes(),
+                    );
+                }
+            }
+        });
+        let discovery = ConnectorDiscovery {
+            endpoint: format!("http://127.0.0.1:{port}/mcp"),
+            bearer_token: "d".repeat(64),
+            context_headers: Vec::new(),
+            effect_tools: Vec::new(),
+            control_tools: Vec::new(),
+            peer_key: peer_key.clone(),
+        };
+        let document = DiscoveryDocument {
+            schema_version: "fixture".to_owned(),
+            endpoint: discovery.endpoint.clone(),
+            generation: "g".repeat(32),
+            tokens: HashMap::new(),
+            control_token: "t".repeat(64),
+            context_headers: Vec::new(),
+            effect_tools: Vec::new(),
+            control_tools: Vec::new(),
+            peer_key,
+        };
+        let definition = McpServerDefinition {
+            protocol_revision: crate::application::PROTOCOL_REVISION,
+            compatible_protocol_revisions: crate::application::COMPATIBLE_PROTOCOL_REVISIONS,
+            server_name: "fixture-service",
+            server_version: "1",
+            max_message_bytes: crate::application::MAX_MCP_FRAME_BYTES,
+        };
+
+        assert_eq!(
+            connector_exchange(
+                &discovery,
+                None,
+                crate::application::PROTOCOL_REVISION,
+                b"{}",
+                &definition
+            ),
+            Err(ConnectorExchangeError::PeerUpgrade)
+        );
+        assert!(matches!(
+            bound_control_stop(&document, &|| false),
+            BoundControl::PeerUpgrade
+        ));
+        assert!(!connector_health(&discovery));
+        assert_eq!(
+            connector_close_session(
+                &discovery,
+                "a-session",
+                crate::application::PROTOCOL_REVISION
+            )
+            .unwrap_err()
+            .to_string(),
+            "flr_connector_peer_upgrade"
+        );
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            4,
+            "every surface made only the proof connection — no unproven socket carried a credential"
+        );
+        let _ = release.send(());
+        server.join().expect("fixture server");
+    }
+
+    /// A declared context field may name a header the exchange already
+    /// carries — `accept` is the supported case: the HTTP client this
+    /// transport replaced answered it with `Request::set`, so the declared
+    /// value must replace the default line rather than doubling a header
+    /// the closed parser refuses with 400. The exchange succeeds and the
+    /// backend reads the mapped attribute off the session's caller scope.
+    #[test]
+    fn a_context_field_naming_accept_replaces_the_default() {
+        let _serial = crate::private_state::STATE_ROOT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let root = fixture_root("context-accept");
+        let (seen, observed) = std::sync::mpsc::channel();
+        let (service, definition) = fixture_service_with_context(
+            InProcessBackend::new(move |request| {
+                let _ = seen.send(request.caller.attributes.get("acceptHeader").cloned());
+                Ok(serde_json::json!({}))
+            }),
+            vec![ContextField::new("acceptHeader", "accept", "FLR_FIXTURE_ACCEPT").unwrap()],
+        );
+        let discovery = load_connector_discovery("fixture").unwrap();
+        // The variable is unique to this test and the lock serializes the
+        // state-root fixtures, so nothing else observes it.
+        unsafe { std::env::set_var("FLR_FIXTURE_ACCEPT", "fixture-accept.v1") };
+
+        let (status, session, _) = exchange_or_retry(
+            &discovery,
+            None,
+            &initialize_body(crate::application::PROTOCOL_REVISION),
+            &definition,
+        );
+        assert_eq!(status, 200, "a mapped accept must not double the line");
+        let session = session.expect("initialize mints the session");
+        let call = encode_http_body(
+            &McpMessage::request(
+                2_i64,
+                "tools/call",
+                serde_json::json!({"name":"fixture_tool","arguments":{}})
+                    .as_object()
+                    .cloned(),
+            )
+            .unwrap(),
+            crate::application::MAX_MCP_FRAME_BYTES,
+        )
+        .unwrap();
+        let (status, _, _) = exchange_or_retry(&discovery, Some(&session), &call, &definition);
+        assert_eq!(status, 200);
+        assert_eq!(
+            observed
+                .recv_timeout(Duration::from_secs(10))
+                .expect("the backend saw the call")
+                .as_deref(),
+            Some("fixture-accept.v1"),
+            "the declared value replaced the default accept line"
+        );
+
+        unsafe { std::env::remove_var("FLR_FIXTURE_ACCEPT") };
+        drop(service);
+        crate::private_state::clear_state_root_override();
+        fs::remove_dir_all(&root).unwrap();
     }
 }
