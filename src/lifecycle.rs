@@ -203,6 +203,14 @@ fn stop() -> Result<Value> {
             thread::sleep(Duration::from_millis(25));
             continue;
         };
+        // The lease is the liveness oracle: check it before contacting
+        // what a possibly stale document names. A generation that already
+        // exited abandoned its port to any squatter, and no exchange is
+        // owed to a peer nobody owns.
+        if !service_lease_held() {
+            clean_stale_generation(&document.generation);
+            return Ok(status());
+        }
         let endpoint = document
             .endpoint
             .strip_suffix("/mcp")
@@ -305,6 +313,13 @@ pub fn execute(action: &str, config: Option<&Path>) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{
+        net::TcpListener,
+        sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        },
+    };
 
     fn fixture(tag: &str, content: &[u8]) -> (std::path::PathBuf, std::path::PathBuf) {
         let root = env::temp_dir().join(format!(
@@ -443,23 +458,7 @@ mod tests {
             }
         });
 
-        let document = transport::DiscoveryDocument {
-            schema_version: "flr.discovery.v1".to_owned(),
-            endpoint: format!("http://127.0.0.1:{port}/mcp"),
-            generation: "a".repeat(32),
-            tokens: std::collections::HashMap::from([("fixture".to_owned(), "d".repeat(64))]),
-            control_token: "b".repeat(64),
-            context_headers: Vec::new(),
-            effect_tools: Vec::new(),
-            control_tools: Vec::new(),
-            peer_key,
-        };
-        private_state::atomic_write_private_text_bounded(
-            &root.join("discovery.json"),
-            &serde_json::to_string(&document).expect("document"),
-            16 * 1024,
-        )
-        .expect("publish discovery");
+        publish(&root, &fixture_document(port));
 
         // Hold the generation lease on this open file description: flock
         // conflicts across open file descriptions, so the liveness probe
@@ -503,6 +502,181 @@ mod tests {
         );
         server.join().expect("fixture server");
 
+        private_state::clear_state_root_override();
+        fs::remove_dir_all(&root).expect("cleanup");
+    }
+
+    /// A unique canonicalized state root installed as the override — the
+    /// caller holds `STATE_ROOT_TEST_LOCK` for the whole test.
+    fn state_root(tag: &str) -> std::path::PathBuf {
+        let root = env::temp_dir().join(format!("flr-{tag}-{}", uuid::Uuid::new_v4().simple()));
+        fs::create_dir_all(&root).expect("fixture root");
+        let root = root.canonicalize().expect("canonical root");
+        private_state::set_state_root_override(root.clone());
+        private_state::ensure_private_dir(&root).expect("private root");
+        root
+    }
+
+    /// The abandoned-port squatter: accepts every connection, holds it
+    /// open, and never writes an answer. `accepts` counts contacts; `halt`
+    /// releases the fixture once the test ends.
+    fn silent_squatter() -> (
+        u16,
+        Arc<AtomicUsize>,
+        Arc<AtomicBool>,
+        thread::JoinHandle<()>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let port = listener.local_addr().expect("address").port();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let halt = Arc::new(AtomicBool::new(false));
+        let handle = thread::spawn({
+            let accepts = Arc::clone(&accepts);
+            let halt = Arc::clone(&halt);
+            move || {
+                let mut held = Vec::new();
+                while !halt.load(Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            accepts.fetch_add(1, Ordering::SeqCst);
+                            held.push(stream);
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            }
+        });
+        (port, accepts, halt, handle)
+    }
+
+    /// A well-formed discovery document naming `port` — the shape the
+    /// service itself would have published for a live generation.
+    fn fixture_document(port: u16) -> transport::DiscoveryDocument {
+        transport::DiscoveryDocument {
+            schema_version: "flr.discovery.v1".to_owned(),
+            endpoint: format!("http://127.0.0.1:{port}/mcp"),
+            generation: "a".repeat(32),
+            tokens: std::collections::HashMap::from([("fixture".to_owned(), "d".repeat(64))]),
+            control_token: "b".repeat(64),
+            context_headers: Vec::new(),
+            effect_tools: Vec::new(),
+            control_tools: Vec::new(),
+            peer_key: "c".repeat(64),
+        }
+    }
+
+    fn publish(root: &Path, document: &transport::DiscoveryDocument) {
+        private_state::atomic_write_private_text_bounded(
+            &root.join("discovery.json"),
+            &serde_json::to_string(document).expect("document"),
+            16 * 1024,
+        )
+        .expect("publish discovery");
+    }
+
+    /// A generation that already exited leaves its port to any squatter:
+    /// stop checks the lease before contacting stale discovery, so a peer
+    /// that accepts but never answers is never contacted at all.
+    #[test]
+    fn a_released_lease_short_circuits_stale_discovery() {
+        let _serial = private_state::STATE_ROOT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let root = state_root("stop-stale");
+        let (port, accepts, halt, server) = silent_squatter();
+        // The lock file exists — the generation created it — but nothing
+        // holds it.
+        fs::write(root.join("service.lock"), b"").expect("lease file");
+        publish(&root, &fixture_document(port));
+
+        let outcome = thread::spawn(stop);
+        for _ in 0..400 {
+            if outcome.is_finished() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            outcome.is_finished(),
+            "stop must resolve promptly — the released lease makes the stale peer irrelevant"
+        );
+        let value = outcome.join().expect("stop thread").expect("stop resolves");
+        assert_eq!(value["state"], "stopped");
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            0,
+            "the stale squatter was never contacted"
+        );
+        assert!(
+            !root.join("discovery.json").exists(),
+            "the stale generation was reclaimed"
+        );
+
+        halt.store(true, Ordering::SeqCst);
+        server.join().expect("fixture server");
+        private_state::clear_state_root_override();
+        fs::remove_dir_all(&root).expect("cleanup");
+    }
+
+    /// While the lease is held the peer is genuinely probed — but an
+    /// unanswered challenge is bounded on its own, so a silent squatter
+    /// cannot suspend stop past the released lease: the bound rides on the
+    /// proof, while the generation's graceful drain stays unbounded.
+    #[test]
+    fn a_silent_peer_cannot_hold_stop_past_the_lease() {
+        let _serial = private_state::STATE_ROOT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let root = state_root("stop-silent");
+        let (port, accepts, halt, server) = silent_squatter();
+        publish(&root, &fixture_document(port));
+        // Hold the generation lease on this open file description, exactly
+        // as a live serve process would.
+        let lease = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(root.join("service.lock"))
+            .expect("lease file");
+        lease
+            .try_lock_exclusive()
+            .expect("the fixture holds the lease");
+
+        let outcome = thread::spawn(stop);
+        for _ in 0..400 {
+            if accepts.load(Ordering::SeqCst) > 0 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            accepts.load(Ordering::SeqCst) > 0,
+            "the lease-held peer is still probed"
+        );
+        drop(lease);
+        for _ in 0..800 {
+            if outcome.is_finished() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            outcome.is_finished(),
+            "the bounded challenge returns, so stop observes the dropped lease"
+        );
+        let value = outcome
+            .join()
+            .expect("stop thread")
+            .expect("stop resolves once the lease drops");
+        assert_eq!(value["state"], "stopped");
+
+        halt.store(true, Ordering::SeqCst);
+        server.join().expect("fixture server");
         private_state::clear_state_root_override();
         fs::remove_dir_all(&root).expect("cleanup");
     }
