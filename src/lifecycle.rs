@@ -13,6 +13,7 @@ use fs2::FileExt;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
+    cell::Cell,
     env, fs,
     io::Read,
     path::Path,
@@ -370,7 +371,16 @@ fn foreign_document_verdict() -> ForeignVerdict {
         .unwrap_or_default();
     let generation = document.get("generation").and_then(Value::as_str);
     let peer_key = document.get("peerKey").and_then(Value::as_str);
-    let evidence = || service_lease_evidence(generation, endpoint);
+    // Whether the holder record ever named this document's own
+    // generation during this classification: a holder observed bound
+    // must still be bound when the verdict lands — bound decayed to
+    // anything less means the recorded publisher's hold ended mid-proof.
+    let bound = Cell::new(false);
+    let evidence = || {
+        let evidence = service_lease_evidence(generation, endpoint);
+        bound.set(bound.get() || matches!(evidence, transport::HolderEvidence::Bound));
+        evidence
+    };
     let first = transport::endpoint_contract(endpoint, peer_key, &evidence);
     if !matches!(
         first,
@@ -408,9 +418,13 @@ fn foreign_document_verdict() -> ForeignVerdict {
         ForeignVerdict::Pending => false,
     };
     // After the final network exchange the answer could already be a
-    // departed publisher's buffered reply: revalidate the document, the
-    // lease, and that the holder record has not moved to another
-    // claimant before the verdict lands.
+    // departed publisher's buffered reply: revalidate the document and
+    // the lease evidence together before the verdict lands. The closing
+    // check is the evidence probe itself — it re-verifies the lease
+    // under the marker, so a release landing after any earlier held
+    // check reads Free and fails — and a holder the record bound to
+    // this document must still be bound, never decayed to an
+    // unrecorded hold, a released lease, or a successor's claim.
     let confirmed = service_lease_held()
         && same_document()
         && transport::endpoint_contract(endpoint, peer_key, &evidence) == first
@@ -418,8 +432,11 @@ fn foreign_document_verdict() -> ForeignVerdict {
         && service_lease_held()
         && same_owner()
         && same_document()
-        && service_lease_held()
-        && !matches!(evidence(), transport::HolderEvidence::Other);
+        && match evidence() {
+            transport::HolderEvidence::Bound => true,
+            transport::HolderEvidence::Unknown => !bound.get(),
+            transport::HolderEvidence::Free | transport::HolderEvidence::Other => false,
+        };
     if confirmed {
         verdict
     } else {
@@ -868,11 +885,18 @@ pub fn serve(config: &Path) -> Result<Value> {
     let root = private_state::state_root()?;
     private_state::ensure_private_dir(&root)?;
     let lease = claim_service_lease(&root)?;
-    let service = HttpService::start(application, definition, context_fields)?;
-    // Bind the holder's identity to the lease it claims: a probe that
-    // finds this slot contended can then tell the serving generation
-    // from an anonymous one instead of trusting whoever holds it.
-    declare_lease_holder(&root, &service.generation, service.endpoint())?;
+    // Bind the holder's identity to the lease it claims — before
+    // discovery publishes or the listener answers, so a probe that
+    // finds this slot contended can tell the serving generation from an
+    // anonymous one, and a declaration that fails is a startup failure
+    // the detached starter sees rather than a published service that
+    // tears itself down.
+    let service = HttpService::start_declared(
+        application,
+        definition,
+        context_fields,
+        |generation, endpoint| declare_lease_holder(&root, generation, endpoint),
+    )?;
     // Park until the generation's own signal: a control-stop request or the
     // listener thread ending. No poll loop — the signals fire exactly once.
     service.wait_exit();
@@ -1640,6 +1664,85 @@ mod tests {
                             successor = Some(hold_lease_claiming(&root));
                         } else {
                             lease = Some(hold_lease(&root));
+                        }
+                    }
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{proof}",
+                        proof.len()
+                    );
+                }
+                while !halt.load(Ordering::SeqCst) {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                drop(successor);
+            }
+        });
+        (port, accepts, halt, handle)
+    }
+
+    /// `proving_handoff_then_exit` with a record-protocol publisher as
+    /// the first holder: it owns the slot under a record bound to the
+    /// document's own generation and endpoint, so every probe before
+    /// the handoff reads the holder bound to this document. The last
+    /// answer carries the handoff — listener, service lease and record
+    /// lease all end — and `with_successor` decides what the slot shows
+    /// afterward: a pre-record claimant's bare hold (the record lease
+    /// left free, the bound holder's record now residue) or nobody.
+    /// `accepts` counts the proofs answered; `halt` releases the parked
+    /// thread, which keeps the successor's hold until then.
+    fn proving_bound_handoff_then_exit(
+        root: &Path,
+        peer_key: &str,
+        requests: usize,
+        with_successor: bool,
+    ) -> (
+        u16,
+        Arc<AtomicUsize>,
+        Arc<AtomicBool>,
+        thread::JoinHandle<()>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("address").port();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let halt = Arc::new(AtomicBool::new(false));
+        let handle = thread::spawn({
+            let root = root.to_path_buf();
+            let peer_key = peer_key.to_owned();
+            let accepts = Arc::clone(&accepts);
+            let halt = Arc::clone(&halt);
+            move || {
+                let mut listener = Some(listener);
+                let mut lease = Some(hold_lease_as(
+                    &root,
+                    &"a".repeat(32),
+                    &fixture_endpoint(port),
+                ));
+                let mut successor: Option<fs::File> = None;
+                for index in 0..requests {
+                    let Ok((mut stream, _)) = listener.as_ref().expect("listener").accept() else {
+                        break;
+                    };
+                    accepts.fetch_add(1, Ordering::SeqCst);
+                    let Some(head) = read_request_head(&mut stream) else {
+                        continue;
+                    };
+                    let challenge = head
+                        .split("x-flr-peer-challenge: ")
+                        .nth(1)
+                        .and_then(|rest| rest.split("\r\n").next())
+                        .unwrap_or_default()
+                        .to_owned();
+                    let proof = transport::peer_proof(&peer_key, &challenge);
+                    if index + 1 == requests {
+                        // The bound publisher's exit: every hold ends
+                        // before the last answer leaves — the record
+                        // lease with it — while a pre-record successor's
+                        // bare hold may keep the slot contended.
+                        drop(listener.take());
+                        drop(lease.take());
+                        if with_successor {
+                            successor = Some(hold_lease(&root));
                         }
                     }
                     let _ = write!(
@@ -2804,6 +2907,74 @@ mod tests {
         assert!(
             !foreign_holder_live(),
             "a record-era successor's claim ends the departed publisher's verdict"
+        );
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            3,
+            "the handoff landed inside the final generation proof"
+        );
+
+        halt.store(true, Ordering::SeqCst);
+        server.join().expect("fixture server");
+        private_state::clear_state_root_override();
+        fs::remove_dir_all(&root).expect("cleanup");
+    }
+
+    /// The closing revalidation must not accept a released lease: the
+    /// bound publisher proves the document under its record, then every
+    /// hold — slot and record lease — ends as its last answer leaves.
+    /// A bare held check earlier in the chain passed while the holder
+    /// was still there; the verdict is owed only to a holder still
+    /// present at the end, and a freed slot is not one.
+    #[test]
+    fn a_verdict_dies_when_the_bound_holder_exits_after_the_final_check() {
+        let _serial = private_state::STATE_ROOT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let root = state_root("foreign-bound-exit");
+        let peer_key = "c".repeat(64);
+        // Answers all three proofs under the bound record; the slot
+        // and the record lease die with the last answer.
+        let (port, accepts, halt, server) =
+            proving_bound_handoff_then_exit(&root, &peer_key, 3, false);
+        publish_oversized_keyed(&root, port);
+        assert!(
+            !foreign_holder_live(),
+            "a verdict that outlives its bound holder's lease is not a verdict"
+        );
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            3,
+            "all three proofs were answered before the bound holder exited"
+        );
+
+        halt.store(true, Ordering::SeqCst);
+        server.join().expect("fixture server");
+        private_state::clear_state_root_override();
+        fs::remove_dir_all(&root).expect("cleanup");
+    }
+
+    /// A bound publisher succeeded by a pre-record claimant: the slot
+    /// stays contended the whole time — every held check passes — but
+    /// the record lease dies with the publisher, so the leftover record
+    /// is residue and the closing evidence reads an unrecorded hold
+    /// where a bound one stood. A generation the record once bound must
+    /// remain bound: decayed evidence is not ownership.
+    #[test]
+    fn a_verdict_dies_when_the_bound_holder_yields_to_a_bare_successor() {
+        let _serial = private_state::STATE_ROOT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let root = state_root("foreign-bound-bare-successor");
+        let peer_key = "c".repeat(64);
+        // Answers all three proofs under the bound record; the slot
+        // changes hands to a recordless holder under the last answer.
+        let (port, accepts, halt, server) =
+            proving_bound_handoff_then_exit(&root, &peer_key, 3, true);
+        publish_oversized_keyed(&root, port);
+        assert!(
+            !foreign_holder_live(),
+            "a bound holder that decays to an unrecorded one is not the verdict's owner"
         );
         assert_eq!(
             accepts.load(Ordering::SeqCst),

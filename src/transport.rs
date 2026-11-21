@@ -120,6 +120,20 @@ impl HttpService {
         definition: McpServerDefinition,
         context_fields: Vec<ContextField>,
     ) -> Result<Self> {
+        Self::start_declared(application, definition, context_fields, |_, _| Ok(()))
+    }
+
+    /// `start` with the caller's holder declaration completed inside the
+    /// startup window: `declare` runs once the endpoint exists but
+    /// before discovery is written or the listener answers, so a
+    /// declaration that fails is a startup failure — never a service
+    /// that already published and answered and then tore itself down.
+    pub(crate) fn start_declared(
+        application: Dispatcher,
+        definition: McpServerDefinition,
+        context_fields: Vec<ContextField>,
+        declare: impl FnOnce(&str, &str) -> Result<()>,
+    ) -> Result<Self> {
         // The listener blocks in accept: an idle service spends nothing on
         // wakeups. Stopping injects one wake connection, and the drain is
         // signalled by the last connection permit dropping.
@@ -138,6 +152,7 @@ impl HttpService {
         let probe_catalog = application.catalog_names();
         let engine = McpServerEngine::new(definition, application.clone())?;
         let generation = uuid::Uuid::new_v4().simple().to_string();
+        let endpoint = format!("http://{address}/mcp");
         // The token map is the capability set made concrete: exactly the
         // callers the registry admits. Publishing it here also lets the
         // connector distinguish "this caller has no seat" from "the service
@@ -169,11 +184,15 @@ impl HttpService {
             })
             .collect::<HashMap<_, _>>();
         let discovery_path = discovery_path()?;
+        // The last fallible step before publication: the caller's
+        // declaration must land while neither a document nor an answer
+        // can name this generation.
+        declare(&generation, &endpoint)?;
         write_discovery(
             &discovery_path,
             &DiscoveryDocument {
                 schema_version: DISCOVERY_SCHEMA.to_owned(),
-                endpoint: format!("http://{address}/mcp"),
+                endpoint: endpoint.clone(),
                 generation: generation.clone(),
                 tokens: tokens.clone(),
                 control_token: control_token.clone(),
@@ -184,7 +203,7 @@ impl HttpService {
             },
         )?;
         let probe_identity = ConnectorDiscovery {
-            endpoint: format!("http://{address}/mcp"),
+            endpoint,
             bearer_token: tokens
                 .keys()
                 .min()
@@ -239,6 +258,7 @@ impl HttpService {
 
     /// The endpoint this generation published — what the service lease
     /// record binds the holder to.
+    #[cfg(test)]
     pub(crate) fn endpoint(&self) -> &str {
         &self.probe_identity.endpoint
     }
@@ -2312,12 +2332,9 @@ mod tests {
         fixture_service_with_context(handler, Vec::new())
     }
 
-    /// `fixture_service` publishing the given caller-context fields, the
-    /// way a configured deployment declares them.
-    fn fixture_service_with_context(
-        handler: InProcessBackend,
-        context_fields: Vec<ContextField>,
-    ) -> (HttpService, McpServerDefinition) {
+    /// `fixture_service_with_context` decomposed, so a test can drive
+    /// `HttpService::start_declared` itself.
+    fn fixture_parts(handler: InProcessBackend) -> (Dispatcher, McpServerDefinition) {
         let dispatcher = Dispatcher::from_registrations(vec![
             Registration::new(
                 "fixture",
@@ -2345,6 +2362,16 @@ mod tests {
             server_version: "1",
             max_message_bytes: crate::application::MAX_MCP_FRAME_BYTES,
         };
+        (dispatcher, definition)
+    }
+
+    /// `fixture_service` publishing the given caller-context fields, the
+    /// way a configured deployment declares them.
+    fn fixture_service_with_context(
+        handler: InProcessBackend,
+        context_fields: Vec<ContextField>,
+    ) -> (HttpService, McpServerDefinition) {
+        let (dispatcher, definition) = fixture_parts(handler);
         (
             HttpService::start(dispatcher, definition.clone(), context_fields).unwrap(),
             definition,
@@ -2709,6 +2736,75 @@ mod tests {
         assert!(
             !root.join("discovery.json").exists(),
             "nothing was published for readers to reject"
+        );
+
+        crate::private_state::clear_state_root_override();
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// `start_declared` completes the caller's declaration inside the
+    /// startup window: the endpoint exists — the listener is bound and
+    /// the generation drawn — but discovery is not yet written and the
+    /// accept loop has not started, so the declaration cannot race a
+    /// publication or an answer. A declaration that fails surfaces as a
+    /// startup failure: nothing publishes, nothing serves.
+    #[test]
+    fn a_holder_declaration_lands_before_publication() {
+        let _serial = crate::private_state::STATE_ROOT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let root = fixture_root("declared-start");
+        let declared = Arc::new(Mutex::new(Vec::new()));
+        let service = {
+            let (dispatcher, definition) =
+                fixture_parts(InProcessBackend::new(|_| Ok(serde_json::json!({}))));
+            let declared = Arc::clone(&declared);
+            let discovery = root.join("discovery.json");
+            HttpService::start_declared(
+                dispatcher,
+                definition,
+                Vec::new(),
+                move |generation, endpoint| {
+                    assert!(
+                        !discovery.exists(),
+                        "the declaration completes before discovery publishes"
+                    );
+                    declared
+                        .lock()
+                        .expect("declared")
+                        .push((generation.to_owned(), endpoint.to_owned()));
+                    Ok(())
+                },
+            )
+            .expect("the service starts once its declaration lands")
+        };
+        let declared = declared.lock().expect("declared");
+        assert_eq!(declared.len(), 1, "the declaration ran exactly once");
+        assert_eq!(declared[0].0, service.generation);
+        assert_eq!(declared[0].1, service.endpoint());
+        drop(declared);
+        assert!(
+            root.join("discovery.json").exists(),
+            "publication follows the completed declaration"
+        );
+        drop(service);
+        assert!(
+            !root.join("discovery.json").exists(),
+            "the dropped service's document is gone before the failure case runs"
+        );
+
+        let (dispatcher, definition) =
+            fixture_parts(InProcessBackend::new(|_| Ok(serde_json::json!({}))));
+        assert!(
+            HttpService::start_declared(dispatcher, definition, Vec::new(), |_, _| {
+                Err(anyhow!("declaration refused"))
+            })
+            .is_err(),
+            "a refused declaration is a startup failure, not a published service"
+        );
+        assert!(
+            !root.join("discovery.json").exists(),
+            "nothing published for a declaration that failed"
         );
 
         crate::private_state::clear_state_root_override();
