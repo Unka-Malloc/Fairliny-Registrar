@@ -6,10 +6,18 @@
 # control channel, and the caller set the adapter registry admits (the mesh
 # members, in provider-id order).
 #
-# Run it beside a host data root:
+# The backend is host-supplied: a preset ships the registration, never the
+# adapter binary. Install `mesh-host` on PATH — or write its absolute path
+# into `[service.backend].program` — before launch, then run it beside the
+# host's data root:
 #
 #   MESH_HOME=<host data root> FLR_HOME=<any state root> \
 #       flr service start --config presets/subagents.toml
+#
+# For a smoke run of the lifecycle itself — no adapter installed — the
+# repository ships `flr-stub-backend`, a compatible framed-protocol child
+# that echoes each call's request: point `program` at it (empty `args`) and
+# every tool here answers instead of failing `flr_backend_unavailable`.
 #
 # Point an admitted caller at it with `flr connector --caller <provider>`
 # bound to the same FLR_HOME. MESH_HOME must also be visible to the

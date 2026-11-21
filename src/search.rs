@@ -68,8 +68,12 @@ pub const MAX_RETRIEVAL_TOTAL_BYTES: usize = 2 * 1024 * 1024;
 /// All-pairs similarity reports the whole upper triangle, so the collection
 /// it runs on is kept small by declaration.
 pub const MAX_SIMILARITY_DOCUMENTS: usize = 64;
-/// Upper bound on pairs one similarity call may return.
+/// Upper bound on pairs one similarity call may return per page.
 pub const MAX_SIMILARITY_PAIRS: usize = 256;
+/// The pair count the largest admitted collection yields — the whole upper
+/// triangle — and therefore the bound on the `offset` paging parameter.
+pub const MAX_SIMILARITY_TOTAL_PAIRS: usize =
+    MAX_SIMILARITY_DOCUMENTS * (MAX_SIMILARITY_DOCUMENTS - 1) / 2;
 
 /// The tool names [`retrieval_registration`] declares. They are generic by
 /// design — the crate cannot know what a host calls anything else — and a
@@ -416,6 +420,11 @@ pub fn retrieval_registration(
                     "maxLength": MAX_RETRIEVAL_DOCUMENT_BYTES,
                 },
                 "limit": {"type": "integer", "minimum": 1, "maximum": MAX_SIMILARITY_PAIRS},
+                "offset": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": MAX_SIMILARITY_TOTAL_PAIRS,
+                },
             },
         }),
         false,
@@ -507,11 +516,19 @@ fn similar_documents(
                 .get("limit")
                 .and_then(Value::as_u64)
                 .unwrap_or(MAX_SIMILARITY_PAIRS as u64) as usize;
+            let offset = arguments.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
             let total = pairs.len();
-            pairs.truncate(limit.min(MAX_SIMILARITY_PAIRS));
+            // The ranked triangle is deterministic, so `limit` + `offset`
+            // page the whole result — `total` always counts every pair.
+            let page: Vec<_> = pairs
+                .into_iter()
+                .skip(offset)
+                .take(limit.min(MAX_SIMILARITY_PAIRS))
+                .collect();
             Ok(json!({
                 "total": total,
-                "pairs": pairs
+                "offset": offset,
+                "pairs": page
                     .iter()
                     .map(|(left, right, score)| json!({
                         "left": left,
@@ -1366,6 +1383,79 @@ mod tests {
         )
         .unwrap();
         assert!(unrelated["score"].as_f64().unwrap() < pair["score"].as_f64().unwrap());
+    }
+
+    /// `limit` bounds one page, not the result: `offset` pages the whole
+    /// ranked upper triangle, `total` always counts every pair, and the
+    /// page bound is declared in the closed schema.
+    #[test]
+    fn text_similarity_paginates_the_whole_ranked_triangle() {
+        let registry = retrieval_registry();
+        let admitted = caller("host-caller", true);
+        // 30 slices -> 435 pairs, more than one page can hold.
+        let documents: Vec<Value> = (0..30)
+            .map(|index| json!(format!("slice {index} unique content token{index}")))
+            .collect();
+        let first = call(
+            &registry,
+            &admitted,
+            TEXT_SIMILARITY_TOOL,
+            json!({"documents": documents}),
+        )
+        .unwrap();
+        assert_eq!(first["total"], 435);
+        assert_eq!(
+            first["pairs"].as_array().unwrap().len(),
+            MAX_SIMILARITY_PAIRS
+        );
+        let second = call(
+            &registry,
+            &admitted,
+            TEXT_SIMILARITY_TOOL,
+            json!({"documents": documents, "offset": MAX_SIMILARITY_PAIRS}),
+        )
+        .unwrap();
+        assert_eq!(second["total"], 435);
+        assert_eq!(second["offset"], MAX_SIMILARITY_PAIRS as u64);
+        assert_eq!(second["pairs"].as_array().unwrap().len(), 435 - 256);
+
+        // The two pages partition the triangle in score order with no
+        // overlap and no pair lost between them.
+        let mut seen = std::collections::BTreeSet::new();
+        let mut highest = f64::INFINITY;
+        for pair in first["pairs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .chain(second["pairs"].as_array().unwrap())
+        {
+            let left = pair["left"].as_u64().unwrap();
+            let right = pair["right"].as_u64().unwrap();
+            let score = pair["score"].as_f64().unwrap();
+            assert!(score <= highest, "pages keep the ranked order");
+            highest = score;
+            assert!(seen.insert((left, right)), "no pair repeats across pages");
+        }
+        assert_eq!(seen.len(), 435, "the pages cover the whole triangle");
+
+        // The paging bound is declared: out-of-range offsets refuse at
+        // schema validation, never silently clamp.
+        assert!(
+            !registry.validate_tool_arguments(
+                TEXT_SIMILARITY_TOOL,
+                json!({"documents": ["a", "b"], "offset": -1})
+                    .as_object()
+                    .unwrap(),
+            )
+        );
+        assert!(
+            !registry.validate_tool_arguments(
+                TEXT_SIMILARITY_TOOL,
+                json!({"documents": ["a", "b"], "offset": MAX_SIMILARITY_TOTAL_PAIRS + 1})
+                    .as_object()
+                    .unwrap(),
+            )
+        );
     }
 
     #[test]

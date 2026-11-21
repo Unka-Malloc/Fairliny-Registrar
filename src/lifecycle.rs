@@ -86,6 +86,47 @@ fn current() -> Option<transport::DiscoveryDocument> {
         .ok()
         .and_then(|path| transport::read_discovery(&path).ok())
 }
+
+/// The verdict when the running generation predates this binary's control
+/// contract: only the binary that started it holds the old contract, so the
+/// caller is told to stop it with that installed binary rather than wait on
+/// a republish that can never come.
+fn peer_upgrade_error() -> anyhow::Error {
+    anyhow!(
+        "flr_service_peer_upgrade: the running generation predates this binary; \
+         stop it with its installed binary, then retry"
+    )
+}
+
+/// Whether a discovery document exists that this binary cannot admit — the
+/// signature of a generation installed before the contract grew its current
+/// fields. Such a holder never republishes a readable document, so waits
+/// that key on `current()` must treat it as a definitive verdict, never as
+/// absence. An absent or unreadable file reports `false`: discovery under
+/// creation is the startup window `stop` already waits out.
+fn foreign_discovery_published() -> bool {
+    let Ok(path) = transport::discovery_path_read_only() else {
+        return false;
+    };
+    let Ok(Some(text)) = private_state::read_existing_private_text_bounded(&path, 16 * 1024) else {
+        return false;
+    };
+    match serde_json::from_str::<transport::DiscoveryDocument>(&text) {
+        Ok(document) => !transport::valid_discovery_document(&document),
+        Err(_) => true,
+    }
+}
+
+/// Reclaim a document this binary cannot admit once the lease is
+/// demonstrably free — the same stale-publication cleanup a readable
+/// document earns, keyed on inadmissibility rather than generation.
+fn clean_stale_foreign_discovery() {
+    if foreign_discovery_published()
+        && let Ok(path) = transport::discovery_path_read_only()
+    {
+        let _ = fs::remove_file(path);
+    }
+}
 fn status() -> Value {
     let running = current().is_some_and(|document| {
         let Some((caller, _)) = document.tokens.iter().next() else {
@@ -168,6 +209,13 @@ fn start(config: &Path) -> Result<Value> {
     if status()["state"] == "running" {
         return Ok(status());
     }
+    // A holder whose discovery this binary cannot admit will never
+    // publish a readable document — and a spawned child could never take
+    // its lease either — so the upgrade verdict surfaces now instead of
+    // waiting on a republish that cannot come.
+    if service_lease_held() && foreign_discovery_published() {
+        return Err(peer_upgrade_error());
+    }
     let executable = env::current_exe().map_err(|_| anyhow!("mcp_binary_unavailable"))?;
     let mut child = Command::new(executable)
         .args(serve_args(config)?)
@@ -188,6 +236,9 @@ fn start(config: &Path) -> Result<Value> {
             }
             if !service_lease_held() {
                 return Err(anyhow!("mcp_start_failed"));
+            }
+            if foreign_discovery_published() {
+                return Err(peer_upgrade_error());
             }
         }
         thread::sleep(Duration::from_millis(25));
@@ -226,8 +277,15 @@ fn stop() -> Result<Value> {
             }
             // A service may hold its process lease while its listener is
             // starting and before it publishes discovery. Keep waiting for
-            // the owned generation to become addressable or to exit.
-            None if !service_lease_held() => return Ok(status()),
+            // the owned generation to become addressable or to exit —
+            // unless the published document is one this binary cannot
+            // admit: a holder on the previous contract never republishes,
+            // so the upgrade verdict is the only resolution.
+            None if !service_lease_held() => {
+                clean_stale_foreign_discovery();
+                return Ok(status());
+            }
+            None if foreign_discovery_published() => return Err(peer_upgrade_error()),
             None => thread::sleep(Duration::from_millis(25)),
         }
     };
@@ -236,10 +294,13 @@ fn stop() -> Result<Value> {
             clean_stale_generation(&document.generation);
             return Ok(status());
         }
-        // Discovery naming another generation means the pinned one already
+        // Discovery naming another generation — or a successor's document
+        // this binary cannot admit at all — means the pinned one already
         // exited and a successor owns the state root: the pending stop
         // completes here — it must never be redirected at the successor.
-        if current().is_some_and(|now| now.generation != document.generation) {
+        if current().is_some_and(|now| now.generation != document.generation)
+            || foreign_discovery_published()
+        {
             return Ok(status());
         }
         // The control token crosses only the connection the generation
@@ -324,9 +385,10 @@ fn stop() -> Result<Value> {
     // child that loses the lease to the still-draining holder and reports
     // mcp_start_failed. The stop completes once the pinned holder's lease
     // ends — or a successor's own publication, which already proves the
-    // lease changed hands.
+    // lease changed hands, whether or not this binary can admit it.
     while service_lease_held()
         && current().is_none_or(|value| value.generation == document.generation)
+        && !foreign_discovery_published()
     {
         thread::sleep(Duration::from_millis(25));
     }
@@ -651,6 +713,22 @@ mod tests {
         private_state::atomic_write_private_text_bounded(
             &root.join("discovery.json"),
             &serde_json::to_string(document).expect("document"),
+            16 * 1024,
+        )
+        .expect("publish discovery");
+    }
+
+    /// The discovery document a previous contract published: the same
+    /// shape minus the fields this binary requires. A holder on that
+    /// contract never republishes anything this binary can admit.
+    fn publish_legacy(root: &Path, port: u16) {
+        let mut document = serde_json::to_value(fixture_document(port)).expect("document");
+        let object = document.as_object_mut().expect("object");
+        object.remove("peerKey");
+        object.remove("controlTools");
+        private_state::atomic_write_private_text_bounded(
+            &root.join("discovery.json"),
+            &document.to_string(),
             16 * 1024,
         )
         .expect("publish discovery");
@@ -1241,6 +1319,71 @@ mod tests {
 
         halt.store(true, Ordering::SeqCst);
         server.join().expect("fixture server");
+        private_state::clear_state_root_override();
+        fs::remove_dir_all(&root).expect("cleanup");
+    }
+
+    /// A document on the previous contract under a held lease is a
+    /// definitive verdict, not a wait: the holder never republishes a
+    /// document this binary can admit, so stop must surface the upgrade
+    /// direction instead of waiting for the old generation to exit or
+    /// republish — the hang the upgrade path hit.
+    #[test]
+    fn a_pre_upgrade_document_fails_stop_with_direction() {
+        let _serial = private_state::STATE_ROOT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let root = state_root("stop-foreign");
+        publish_legacy(&root, 9);
+        let lease = hold_lease(&root);
+
+        let outcome = thread::spawn(stop);
+        for _ in 0..400 {
+            if outcome.is_finished() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            outcome.is_finished(),
+            "a foreign document under a held lease must not hang the stop"
+        );
+        let error = outcome
+            .join()
+            .expect("stop thread")
+            .expect_err("the previous contract fails with direction");
+        assert!(
+            error.to_string().starts_with("flr_service_peer_upgrade"),
+            "the verdict must direct the operator to the installed binary"
+        );
+
+        drop(lease);
+        private_state::clear_state_root_override();
+        fs::remove_dir_all(&root).expect("cleanup");
+    }
+
+    /// The same document with no holder is ordinary stale discovery: stop
+    /// reclaims it through lease liveness exactly like a readable
+    /// document, so the next lifecycle command is not trapped by a
+    /// generation that is already gone.
+    #[test]
+    fn a_stale_pre_upgrade_document_is_reclaimed() {
+        let _serial = private_state::STATE_ROOT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let root = state_root("stop-foreign-stale");
+        publish_legacy(&root, 9);
+        // The lock file exists — the generation created it — but nothing
+        // holds it.
+        fs::write(root.join("service.lock"), b"").expect("lease file");
+
+        let value = stop().expect("stop resolves on the free lease");
+        assert_eq!(value["state"], "stopped");
+        assert!(
+            !root.join("discovery.json").exists(),
+            "the stale foreign document was reclaimed"
+        );
+
         private_state::clear_state_root_override();
         fs::remove_dir_all(&root).expect("cleanup");
     }

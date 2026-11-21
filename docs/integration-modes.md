@@ -160,6 +160,14 @@ subagent tools routed to `mesh-host subagents execute --stdin-json` over
 adapter-registry caller set (`antigravity`, `claude-code`, `codex`,
 `cursor`).
 
+A preset ships the registration, never the backend binary: before launch,
+install the host's adapter so `[service.backend].program` resolves — on
+`PATH`, or as an absolute path — and keep the `callers` list honest. The
+catalog publishes without it, but the first tool call needs the child. For
+a no-adapter smoke run the repository ships `flr-stub-backend`, a
+compatible framed-protocol child that echoes each call's request; point
+`program` at it and the preset runs end to end.
+
 Read-only tools (`subagents_list`, `subagent_probe`) keep no
 `effect` flag and no channel reservation. Effect-bearing tools
 (`subagent_delegate`, `subagent_continue`, `subagent_cancel`)
@@ -235,7 +243,10 @@ Embedding hosts can mount it for their own admitted callers with
 non-effect tools: `text_search` (`{documents, query, limit?, mode?}` →
 ranked `{index, score}` matches; `mode` is `keyword` or `hybrid`) and
 `text_similarity` (`{left, right}` for one pair, or `{documents}` for the
-whole upper triangle of a ≤64-slice collection). Collection sizes and byte
+whole upper triangle of a ≤64-slice collection). The triangle is ranked by
+descending score and paged with `limit` (≤256 per call) and `offset` —
+a 64-slice collection yields all 2,016 pairs over consecutive pages while
+`total` always reports the full count. Collection sizes and byte
 volumes are bounded in the declared schemas and enforced fail-closed.
 
 ## Choosing
