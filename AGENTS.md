@@ -5,7 +5,7 @@
 This crate is generic infrastructure: it owns the MCP engine, the
 registration seam, the authenticated loopback boundary, credential custody
 and service lifecycle. It must not grow agent semantics — no host names,
-no tool meanings, no conversation model. Host-specific surfaces (MeshHost's
+no tool meanings, no conversation model. Host-specific surfaces (a host's
 admitted tools, its callers, its child protocol) live exclusively in
 declarative config such as `presets/`, never in the engine, registry or
 transport.

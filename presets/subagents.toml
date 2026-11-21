@@ -1,22 +1,22 @@
-# MeshHost subagent-mesh preset for `flr serve`.
+# Subagent-mesh preset for `flr serve`.
 #
-# This is MeshHost's admitted remote surface as a declarative registration: the
-# five subagent tools routed to `meshhost subagents execute --stdin-json` over
+# A host's admitted remote surface as a declarative registration: five
+# subagent tools routed to `mesh-host subagents execute --stdin-json` over
 # the mesh.stdio.v1 child protocol, `subagent_cancel` on the reserved
 # control channel, and the caller set the adapter registry admits (the mesh
 # members, in provider-id order).
 #
-# Run it beside a MeshHost data root:
+# Run it beside a host data root:
 #
-#   MESH_HOME=<meshhost data root> FLR_HOME=<any state root> \
+#   MESH_HOME=<host data root> FLR_HOME=<any state root> \
 #       flr service start --config presets/subagents.toml
 #
 # Point an admitted caller at it with `flr connector --caller <provider>`
 # bound to the same FLR_HOME. MESH_HOME must also be visible to the
-# backend so `meshhost rpc stdio` resolves its own home — child sessions
+# backend so `mesh-host rpc stdio` resolves its own home — child sessions
 # inherit the real environment, per the environment-fidelity rule.
 #
-# Extending MeshHost's remote surface is additive: more functions mean more
+# Extending a host's remote surface is additive: more functions mean more
 # `[[service]]` blocks (or more tools here), never engine changes. Read-only
 # inventory/probe calls and effect-bearing delegate/continue/cancel calls
 # keep their distinct admission semantics: `effect = true` marks a tool whose
@@ -28,21 +28,21 @@
 name = "subagent-mesh"
 version = "0.14.0"
 
-# The caller-context channel MeshHost binds: session headers → caller scope.
+# The caller-context channel the host binds: session headers → caller scope.
 [[context]]
 attribute = "conversationId"
 header = "x-mesh-conversation-id"
-env = "MESH_MCP_CONVERSATION_ID"
+env = "MESH_CONVERSATION_ID"
 
 [[context]]
 attribute = "membershipId"
 header = "x-mesh-membership-id"
-env = "MESH_MCP_MEMBERSHIP_ID"
+env = "MESH_MEMBERSHIP_ID"
 
 [[context]]
 attribute = "parentDispatchId"
 header = "x-mesh-parent-dispatch-id"
-env = "MESH_MCP_PARENT_DISPATCH_ID"
+env = "MESH_PARENT_DISPATCH_ID"
 
 [[service]]
 name = "subagents"
@@ -52,7 +52,7 @@ callers = ["antigravity", "claude-code", "codex", "cursor"]
 control = ["subagent_cancel"]
 
 [service.backend]
-program = "meshhost"
+program = "mesh-host"
 args = ["rpc", "stdio"]
 protocol = "mesh.stdio.v1"
 workflow_id = "mcp-service"

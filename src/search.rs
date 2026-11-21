@@ -800,7 +800,7 @@ fn cosine(left: &HashMap<String, u32>, right: &HashMap<String, u32>) -> f64 {
 ///
 /// ASCII runs become words (split on `snake_case`, camelCase and
 /// letter/digit boundaries), so `subagent_delegate` is searchable as
-/// `mesh`, `subagent`, `delegate`. Non-ASCII runs — CJK text above all —
+/// `subagent`, `delegate`. Non-ASCII runs — CJK text above all —
 /// become character bigrams, which gives a wordless language useful
 /// overlap without inventing a dictionary. Single-character wide runs stay
 /// as one term so a one-word query is still retrievable.
