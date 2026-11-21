@@ -1531,6 +1531,10 @@ pub(crate) enum HolderEvidence {
     Unknown,
     /// The service lease is not held.
     Free,
+    /// No verified answer at all: a lock or marker error — anything
+    /// that is not proven contention — left the holder undetermined.
+    /// Inconclusive is never evidence and lands no verdict.
+    Inconclusive,
 }
 
 /// Classify the endpoint an inadmissible discovery document names
