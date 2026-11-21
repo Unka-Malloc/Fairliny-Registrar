@@ -252,6 +252,20 @@ fn declare_lease_holder(root: &Path, generation: &str, endpoint: &str) -> Result
 /// marker, never read. A held lease with no valid record is a
 /// generation that predates records — present but unverifiable, never
 /// evidence a credential may cross on.
+/// What a service-lease try-lock outcome proves: a granted lock means
+/// the slot is free and `None` means the refusal is verified
+/// contention — the lease is held. Any other lock error determines
+/// nothing: it is inconclusive, never a held — or an unrecorded —
+/// holder.
+fn service_slot_evidence(attempt: std::io::Result<()>) -> Option<transport::HolderEvidence> {
+    use transport::HolderEvidence;
+    match attempt {
+        Ok(()) => Some(HolderEvidence::Free),
+        Err(error) if lock_contended(&error) => None,
+        Err(_) => Some(HolderEvidence::Inconclusive),
+    }
+}
+
 fn service_lease_evidence(generation: Option<&str>, endpoint: &str) -> transport::HolderEvidence {
     use transport::HolderEvidence;
     let Ok(root) = private_state::state_root_read_only() else {
@@ -264,18 +278,18 @@ fn service_lease_evidence(generation: Option<&str>, endpoint: &str) -> transport
     else {
         return HolderEvidence::Free;
     };
-    if lease.try_lock_exclusive().is_ok() {
-        return HolderEvidence::Free;
+    if let Some(evidence) = service_slot_evidence(lease.try_lock_exclusive()) {
+        return evidence;
     }
-    // Wait out any transition or cleanup in flight, then re-check the
+    // Wait out any transition or cleanup in flight, then re-verify the
     // contention that brought us here: the record is only meaningful
     // while the lease it describes is still held. A marker that cannot
     // be taken is not contention — without it no record is trusted.
     let Ok(_marker) = maintenance_marker(&root) else {
-        return HolderEvidence::Unknown;
+        return HolderEvidence::Inconclusive;
     };
-    if lease.try_lock_exclusive().is_ok() {
-        return HolderEvidence::Free;
+    if let Some(evidence) = service_slot_evidence(lease.try_lock_exclusive()) {
+        return evidence;
     }
     let Ok(holder) = fs::OpenOptions::new()
         .read(true)
@@ -284,7 +298,7 @@ fn service_lease_evidence(generation: Option<&str>, endpoint: &str) -> transport
         .truncate(false)
         .open(root.join(HOLDER_LOCK_FILE))
     else {
-        return HolderEvidence::Unknown;
+        return HolderEvidence::Inconclusive;
     };
     match holder.try_lock_exclusive() {
         // No live owner holds the record lease, so whatever the record
@@ -311,7 +325,7 @@ fn service_lease_evidence(generation: Option<&str>, endpoint: &str) -> transport
                 _ => HolderEvidence::Other,
             }
         }
-        Err(_) => HolderEvidence::Unknown,
+        Err(_) => HolderEvidence::Inconclusive,
     }
 }
 
@@ -435,7 +449,9 @@ fn foreign_document_verdict() -> ForeignVerdict {
         && match evidence() {
             transport::HolderEvidence::Bound => true,
             transport::HolderEvidence::Unknown => !bound.get(),
-            transport::HolderEvidence::Free | transport::HolderEvidence::Other => false,
+            transport::HolderEvidence::Free
+            | transport::HolderEvidence::Other
+            | transport::HolderEvidence::Inconclusive => false,
         };
     if confirmed {
         verdict
@@ -550,13 +566,28 @@ fn service_lease_held() -> bool {
 /// The pair of OS leases a serving generation holds: `_service` is the
 /// service slot itself, `_holder` is the record ownership lease — kept
 /// for the whole holding period so a probe can tell a live holder's
-/// record from a dead one's leftover. Drop order matters: the service
-/// lease releases first, so a free slot never advertises a live record
-/// owner.
+/// record from a dead one's leftover. Teardown order matters: the two
+/// leases release one at a time, so the record is invalidated under the
+/// marker while both are still held — a successor that takes the slot
+/// inside the release interval finds nothing to bind its claim to the
+/// departed holder's document.
 #[derive(Debug)]
 struct ServiceLease {
+    root: std::path::PathBuf,
     _service: fs::File,
     _holder: fs::File,
+}
+
+impl Drop for ServiceLease {
+    fn drop(&mut self) {
+        // The record must stop binding this generation before the slot
+        // it describes can pass to a successor: the marker serializes
+        // the erasure against every probe read exactly as it serializes
+        // every record write, and a marker that cannot be taken still
+        // leaves the erasure attempted rather than skipped.
+        let _marker = maintenance_marker(&self.root).ok();
+        let _ = fs::remove_file(self.root.join(HOLDER_RECORD_FILE));
+    }
 }
 
 /// Claim the service lease for a serving generation. Contention is
@@ -601,6 +632,7 @@ fn claim_service_lease(root: &Path) -> Result<ServiceLease> {
                 let holder = holder_lease(root)?;
                 write_holder_record(root, "-", "")?;
                 return Ok(ServiceLease {
+                    root: root.to_path_buf(),
                     _service: lease,
                     _holder: holder,
                 });
@@ -1787,6 +1819,7 @@ mod tests {
         let holder = holder_lease(root).expect("record lease");
         declare_lease_holder(root, generation, endpoint).expect("declare the holder");
         ServiceLease {
+            root: root.to_path_buf(),
             _service: lease,
             _holder: holder,
         }
@@ -1802,6 +1835,35 @@ mod tests {
     /// The endpoint a fixture document on `port` publishes.
     fn fixture_endpoint(port: u16) -> String {
         format!("http://127.0.0.1:{port}/mcp")
+    }
+
+    /// A failed try-lock is contention only when the OS error proves it:
+    /// every other lock error determines nothing, so the evidence probe
+    /// reports an undetermined holder — never the unrecorded one a
+    /// verdict could land on.
+    #[test]
+    fn an_unverified_lock_error_is_inconclusive() {
+        assert!(
+            matches!(
+                service_slot_evidence(Ok(())),
+                Some(transport::HolderEvidence::Free)
+            ),
+            "a granted try-lock proves the slot free"
+        );
+        assert!(
+            service_slot_evidence(Err(fs2::lock_contended_error())).is_none(),
+            "verified contention keeps the probe on the held path"
+        );
+        assert!(
+            matches!(
+                service_slot_evidence(Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "not contention"
+                ))),
+                Some(transport::HolderEvidence::Inconclusive)
+            ),
+            "a non-contention lock error is inconclusive, not an unrecorded holder"
+        );
     }
 
     /// A contended try-lock must classify as contention on every platform:
@@ -2988,6 +3050,77 @@ mod tests {
         fs::remove_dir_all(&root).expect("cleanup");
     }
 
+    /// The interval between a bound holder's two releases: the record
+    /// is invalidated under the marker while both leases are still held,
+    /// so a pre-record successor that grabs the service slot while the
+    /// departed holder's record lease still looks contended finds no
+    /// record to bind — the slot it owns can never carry the departed
+    /// publisher's document into a verdict.
+    #[test]
+    fn a_successor_in_the_release_gap_inherits_no_verdict() {
+        let _serial = private_state::STATE_ROOT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let root = state_root("foreign-release-gap");
+        let peer_key = "c".repeat(64);
+        // Answers the document's proof exactly once — the single
+        // connection the verdict probe needs before the evidence
+        // rejects it.
+        let (port, accepts, server) = proving_service_then_exit(&peer_key, 1);
+        publish_oversized_keyed(&root, port);
+        // The bound holder: slot, record lease, and a record naming the
+        // document's own generation and endpoint.
+        let lease = hold_lease_as(&root, &"a".repeat(32), &fixture_endpoint(port));
+
+        // The teardown waits on the marker before anything releases:
+        // while a transition holds it, the record still binds and both
+        // leases stay held — the erasure is not raced.
+        let marker = maintenance_marker(&root).expect("the marker is free");
+        let teardown = thread::spawn(move || drop(lease));
+        thread::sleep(Duration::from_millis(150));
+        assert!(
+            !teardown.is_finished(),
+            "the teardown invalidates the record under the marker first"
+        );
+        assert!(
+            root.join(HOLDER_RECORD_FILE).exists(),
+            "the record still binds while the teardown waits on the marker"
+        );
+        drop(marker);
+        teardown.join().expect("teardown thread");
+        assert!(
+            !root.join(HOLDER_RECORD_FILE).exists(),
+            "the record is invalidated before the service slot releases"
+        );
+
+        // The release interval, held open: the successor already owns
+        // the slot while a record lease still reads contended — exactly
+        // the state a legacy claimant would inherit mid-handoff — and
+        // no record exists to bind the slot to the document.
+        let _successor = hold_lease(&root);
+        let _record_hold = holder_lease(&root).expect("record lease");
+        assert!(
+            matches!(
+                service_lease_evidence(Some("a".repeat(32).as_str()), &fixture_endpoint(port)),
+                transport::HolderEvidence::Other
+            ),
+            "a successor's slot plus a contended record lease is no binding"
+        );
+        assert!(
+            !foreign_holder_live(),
+            "the departed publisher's answered proof mints no verdict on the successor's slot"
+        );
+        server.join().expect("fixture server");
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            1,
+            "the endpoint did prove the document before the verdict died"
+        );
+
+        private_state::clear_state_root_override();
+        fs::remove_dir_all(&root).expect("cleanup");
+    }
+
     /// A record is evidence only while a live owner holds the record
     /// lease: a crashed holder's leftover — or one a pre-record binary
     /// inherited with the slot — names a generation nobody owns, and a
@@ -3072,12 +3205,13 @@ mod tests {
         );
 
         // The same broken marker withholds trust from every record: a
-        // held lease probes as an unrecorded holder.
+        // held lease probes as undetermined — never as the unrecorded
+        // holder a verdict could land on.
         let lease = hold_lease(&root);
         assert!(
             matches!(
                 service_lease_evidence(Some("a".repeat(32).as_str()), &fixture_endpoint(9)),
-                transport::HolderEvidence::Unknown
+                transport::HolderEvidence::Inconclusive
             ),
             "no record is trusted when the marker cannot be taken"
         );
