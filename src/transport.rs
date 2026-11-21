@@ -1464,13 +1464,14 @@ pub(crate) enum EndpointContract {
     /// Nothing listens on the named port — the document's publisher is
     /// gone and the document is a stale leftover.
     Dead,
-    /// The live endpoint owns the rejected document. A document carrying
-    /// a peer key proves it directly: the endpoint answered a fresh
-    /// challenge HMACed with exactly that key, which only the document's
-    /// publisher holds. A document too old to carry one proves it
-    /// through the pre-proof contract's admission signature — the
-    /// exact-Host gate answering before the bearer gate, a pair only a
-    /// live boundary of that generation emits.
+    /// The live endpoint owns the rejected document, proven through the
+    /// document's own material. A document carrying a peer key proves it
+    /// directly: the endpoint answered a fresh challenge HMACed with
+    /// exactly that key, which only the document's publisher holds. A
+    /// document too old to carry one proves it through its caller
+    /// credentials: a compatible boundary that admits the document's own
+    /// bearer and refuses a stranger's discriminates a secret only the
+    /// publisher knows.
     Owned,
     /// The probe could not tie the live endpoint to the rejected
     /// document: no answer, an answer no contract this binary knows, or
@@ -1483,13 +1484,23 @@ pub(crate) enum EndpointContract {
 /// Classify the endpoint an inadmissible discovery document names
 /// against the document's own material. `peer_key` is the document's
 /// published key when it carries one: a challenge answered with a proof
-/// verified against it ties the live endpoint to the document — the
-/// only ownership a foreign holder can demonstrate. Everything the
-/// probe cannot tie — an unanswered or inconclusive reply, a proof for
-/// another generation's key, an endpoint that cannot be resolved at
-/// all — is `Indeterminate`, so a squatter that reused a dead
-/// generation's port can never mint an upgrade verdict.
-pub(crate) fn endpoint_contract(endpoint: &str, peer_key: Option<&str>) -> EndpointContract {
+/// verified against it ties the live endpoint to the document — and a
+/// keyed document accepts no lesser evidence, because its publisher is
+/// a proof-generation boundary that would have answered the challenge.
+/// `bearers` are the document's caller credentials: for a document too
+/// old to carry a key, the admission pair — the bearer gate's 401
+/// behind the exact-Host gate's 400 — is only a compatibility signal,
+/// and ownership needs the endpoint to discriminate the document's own
+/// bearer from a stranger's. Everything the probe cannot tie — an
+/// unanswered or inconclusive reply, a proof for another generation's
+/// key, an endpoint that cannot be resolved at all — is
+/// `Indeterminate`, so a squatter that reused a dead generation's port
+/// can never mint an upgrade verdict.
+pub(crate) fn endpoint_contract(
+    endpoint: &str,
+    peer_key: Option<&str>,
+    bearers: &[&str],
+) -> EndpointContract {
     let Some(port) = control_port(endpoint) else {
         return EndpointContract::Indeterminate;
     };
@@ -1513,6 +1524,7 @@ pub(crate) fn endpoint_contract(endpoint: &str, peer_key: Option<&str>) -> Endpo
     ) else {
         return EndpointContract::Indeterminate;
     };
+    let keyed = peer_key.filter(|key| lowercase_hex(key, 64));
     match reply.status {
         // This contract's proof shape. Verified against the document's
         // own key the endpoint is the publisher; every other outcome —
@@ -1522,7 +1534,7 @@ pub(crate) fn endpoint_contract(endpoint: &str, peer_key: Option<&str>) -> Endpo
             let owned = std::str::from_utf8(reply.body.trim_ascii())
                 .ok()
                 .filter(|proof| lowercase_hex(proof, 64))
-                .zip(peer_key.filter(|key| lowercase_hex(key, 64)))
+                .zip(keyed)
                 .is_some_and(|(proof, peer_key)| {
                     constant_time_eq(proof, &peer_proof(peer_key, &challenge))
                 });
@@ -1532,16 +1544,51 @@ pub(crate) fn endpoint_contract(endpoint: &str, peer_key: Option<&str>) -> Endpo
                 EndpointContract::Indeterminate
             }
         }
+        // A keyed document's publisher is a proof-generation boundary:
+        // it would have answered the challenge, so whatever else this
+        // endpoint replied cannot own the document.
+        _ if keyed.is_some() => EndpointContract::Indeterminate,
         // The pre-proof contract has no challenge to answer: every path
         // reaches its bearer gate only after the exact-Host gate, so the
         // challenge earns a 401 while a wrong-Host request earns a 400.
-        // That ordered pair is the admission signature a live boundary
-        // of the rejected document's generation emits on its own port —
-        // the endpoint owns the document. A squatter that merely answers
-        // 401 fails the Host arm and stays indeterminate.
-        401 if foreign_host_gate(port) => EndpointContract::Owned,
+        // That ordered pair says the endpoint is a compatible boundary —
+        // never that it published this document. Ownership needs the
+        // document's own credential material: the endpoint must admit
+        // one of the document's bearers and refuse a stranger's.
+        401 if foreign_host_gate(port) && foreign_document_bearer(port, bearers) => {
+            EndpointContract::Owned
+        }
         _ => EndpointContract::Indeterminate,
     }
+}
+
+/// The ownership arm of the pre-proof signature: the endpoint admits a
+/// caller credential the rejected document published and refuses a
+/// stranger's — the discrimination only the document's publisher can
+/// make. The status pair alone shows compatibility; this exchange is
+/// what ties the endpoint to the document. Bearers arrive over an
+/// untrusted document, so each is checked for header-safe bytes before
+/// it is written into a request line.
+fn foreign_document_bearer(port: u16, bearers: &[&str]) -> bool {
+    let admitted = bearers
+        .iter()
+        .filter(|bearer| valid_header_value(bearer))
+        .any(|bearer| {
+            let request = format!(
+                "GET /health HTTP/1.1\r\nhost: 127.0.0.1:{port}\r\nauthorization: Bearer {bearer}\r\nconnection: close\r\n\r\n"
+            );
+            control_exchange(port, &request, Some(PEER_PROOF_TIMEOUT))
+                .is_some_and(|(status, _)| status != 401)
+        });
+    if !admitted {
+        return false;
+    }
+    let stranger = uuid::Uuid::new_v4().simple().to_string();
+    let request = format!(
+        "GET /health HTTP/1.1\r\nhost: 127.0.0.1:{port}\r\nauthorization: Bearer {stranger}\r\nconnection: close\r\n\r\n"
+    );
+    control_exchange(port, &request, Some(PEER_PROOF_TIMEOUT))
+        .is_some_and(|(status, _)| status == 401)
 }
 
 /// The Host-gate arm of the pre-proof admission signature: a request
