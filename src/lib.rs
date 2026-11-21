@@ -13,9 +13,10 @@
 //!   Tool-name collisions across registrations are a startup error. The
 //!   [`Dispatcher`] implements [`McpApplication`] over the registry.
 //! * `search` — the local BM25 catalog index behind the `tools/search`
-//!   extension: top-K natural-language retrieval over tool names,
-//!   descriptions and declared schema prose, so a caller need not place the
-//!   whole union catalog in its context first.
+//!   extension and the optional Top-K `tools/list` projection: natural-language
+//!   retrieval over tool names, descriptions and declared schema prose,
+//!   followed by a lightweight character-trigram semantic rerank, so a caller
+//!   need not place the whole union catalog in its context first.
 //! * `transport` + `connector` + `lifecycle` + `private_state` — the
 //!   authenticated numeric-loopback HTTP service (exact-Host check, Origin
 //!   omission, per-caller ephemeral bearer tokens in owner-only discovery),
@@ -52,8 +53,8 @@ pub use application::{
 pub use backend::{InProcessBackend, NativeBackend, NativeSpec, REQUEST_PLACEHOLDER};
 pub use registry::{CallerContext, ContextField, Registration, Registry, ToolSpec};
 pub use search::{
-    DEFAULT_SEARCH_LIMIT, MAX_SEARCH_LIMIT, MAX_SEARCH_QUERY_BYTES, SearchResults, ToolMatch,
-    ToolSearchIndex,
+    DEFAULT_PROJECTION_LIMIT, DEFAULT_SEARCH_LIMIT, MAX_SEARCH_LIMIT, MAX_SEARCH_QUERY_BYTES,
+    SearchResults, ToolMatch, ToolProjection, ToolSearchIndex,
 };
 pub use server::*;
 pub use wire::*;

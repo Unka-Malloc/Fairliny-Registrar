@@ -28,13 +28,22 @@ flr connector --caller <provider>                 # stdio bridge for a caller
   enforces that registration's caller allowlist.
 - **Tool search** — `tools/search` is a local extension over that same
   catalog. It scores each tool's name, description and declared schema
-  prose with Okapi BM25, then returns the top-K complete catalog entries
-  for a natural-language intent (`{"query":"delete a conversation",
-  "limit":5}` → `{query, limit, total, tools, matches}`; default 10, max
-  100). A caller can project only the matching subset into its context
-  instead of listing the whole union first; `tools/list` remains the
-  complete catalog. The index is built once from the served catalog,
-  matching `listChanged: false`.
+  prose with Okapi BM25, reranks the candidate set with a lightweight
+  character-trigram semantic pass (morphology and typo proximity, no model
+  or network), then returns the top-K complete catalog entries for a
+  natural-language intent (`{"query":"delete a conversation", "limit":5}`
+  → `{query, limit, total, semanticRerank, tools, matches}`; default 10,
+  max 100). A caller can project only the matching subset into its context
+  instead of listing the whole union first. The index is built once from
+  the served catalog, matching `listChanged: false`.
+- **On-demand projection** — a `[server] projection = "top_k"` deployment
+  (with `top_k = <1..100>`) accepts an intent on `tools/list` itself:
+  `{"query":"delete a conversation","limit":5}` returns only the ranked
+  schemas plus a `projection` block. Omitting the query — or keeping the
+  traditional `projection = "full"` default — still returns the complete
+  catalog, and every omitted entry remains callable. 100+ mounted tools can
+  therefore cost a handful of schemas at cold start instead of the whole
+  union.
 - **Collision = startup error** — two registrations declaring the same tool
   name refuse the whole config before anything serves. Never first-come-wins.
 - **Backends** — `NativeBackend` pools child processes speaking a bounded
@@ -72,7 +81,7 @@ flr connector --caller <provider>                 # stdio bridge for a caller
 src/wire.rs            JSON-RPC/MCP framing, stdio lines, HTTP bodies
 src/server.rs          the service-neutral engine: initialize, tools/list,
                        tools/search, tools/call, cancellation, bounded frames
-src/search.rs          local Okapi BM25 index over tool descriptions/schemas
+src/search.rs          BM25 index + lightweight semantic rerank + Top-K policy
 src/registry.rs        Registration/Registry/ToolSpec/CallerContext/Channel
 src/application.rs     Dispatcher = McpApplication over the Registry
 src/backend/           NativeBackend (pooled child) + InProcessBackend

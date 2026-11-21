@@ -186,7 +186,9 @@ fn standard_metadata_does_not_admit_unknown_or_malformed_params() {
     }
 }
 
-struct SearchApp;
+struct SearchApp {
+    projection: ToolProjection,
+}
 
 fn search_catalog() -> Vec<Value> {
     vec![
@@ -220,6 +222,10 @@ impl McpApplication for SearchApp {
         search_catalog()
     }
 
+    fn tool_projection(&self) -> ToolProjection {
+        self.projection
+    }
+
     fn validate_tool_arguments(&self, name: &str, arguments: &Map<String, Value>) -> bool {
         arguments.is_empty()
             && search_catalog()
@@ -238,6 +244,10 @@ impl McpApplication for SearchApp {
 }
 
 fn search_engine() -> McpServerEngine<SearchApp> {
+    search_engine_with(ToolProjection::Full)
+}
+
+fn search_engine_with(projection: ToolProjection) -> McpServerEngine<SearchApp> {
     McpServerEngine::new(
         McpServerDefinition {
             protocol_revision: "2025-06-18",
@@ -246,7 +256,7 @@ fn search_engine() -> McpServerEngine<SearchApp> {
             server_version: "1.0.0",
             max_message_bytes: MAX_MCP_FRAME_BYTES,
         },
-        SearchApp,
+        SearchApp { projection },
     )
     .unwrap()
 }
@@ -321,6 +331,7 @@ fn tools_search_returns_a_ranked_callable_subset_after_initialize() {
         .to_value();
     assert_eq!(found["result"]["query"], "delete a conversation");
     assert_eq!(found["result"]["limit"], 2);
+    assert_eq!(found["result"]["semanticRerank"], true);
     assert_eq!(found["result"]["tools"][0]["name"], "conversation_delete");
     assert_eq!(found["result"]["matches"][0]["name"], "conversation_delete");
     assert!(found["result"]["matches"][0]["score"].as_f64().unwrap() > 0.0);
@@ -433,4 +444,207 @@ fn tools_search_rejects_malformed_params() {
         .unwrap()
         .to_value();
     assert_eq!(unknown["error"]["code"], -32601);
+}
+
+#[test]
+fn top_k_tools_list_projection_is_opt_in_and_keeps_the_full_list_available() {
+    // The traditional deployment advertises no projection and refuses a
+    // query-bearing list instead of silently ignoring it.
+    let full = search_engine();
+    let full_session = McpSessionState::default();
+    let caller = "caller:search".to_owned();
+    let initialized = full
+        .handle(
+            &full_session,
+            &caller,
+            McpMessage::request(
+                1_i64,
+                "initialize",
+                Some(object(serde_json::json!({
+                    "protocolVersion":"2025-06-18",
+                    "capabilities":{},
+                    "clientInfo":{"name":"search-fixture","version":"1"}
+                }))),
+            )
+            .unwrap(),
+        )
+        .unwrap()
+        .to_value();
+    assert!(
+        initialized["result"]["capabilities"]["tools"]
+            .get("projection")
+            .is_none(),
+        "a full-list deployment must not advertise projection"
+    );
+    let refused = full
+        .handle(
+            &full_session,
+            &caller,
+            McpMessage::request(
+                2_i64,
+                "tools/list",
+                Some(object(serde_json::json!({"query":"delete a conversation"}))),
+            )
+            .unwrap(),
+        )
+        .unwrap()
+        .to_value();
+    assert_eq!(refused["error"]["code"], -32602);
+
+    // A Top-K deployment advertises the mode; a query projects the ranked
+    // subset while a query-less list still returns every catalog entry.
+    let projected = search_engine_with(ToolProjection::TopK { limit: 2 });
+    let session = McpSessionState::default();
+    let caller = initialize_search_session(&projected, &session);
+    let initialized = projected
+        .handle(
+            &session,
+            &caller,
+            McpMessage::request(
+                2_i64,
+                "initialize",
+                Some(object(serde_json::json!({
+                    "protocolVersion":"2025-06-18",
+                    "capabilities":{},
+                    "clientInfo":{"name":"search-fixture","version":"1"}
+                }))),
+            )
+            .unwrap(),
+        )
+        .unwrap()
+        .to_value();
+    assert_eq!(
+        initialized["result"]["capabilities"]["tools"]["projection"]["mode"],
+        "top_k"
+    );
+    assert_eq!(
+        initialized["result"]["capabilities"]["tools"]["projection"]["limit"],
+        2
+    );
+
+    let list = projected
+        .handle(
+            &session,
+            &caller,
+            McpMessage::request(
+                3_i64,
+                "tools/list",
+                Some(object(serde_json::json!({
+                    "query":"delete a conversation",
+                    "limit":1
+                }))),
+            )
+            .unwrap(),
+        )
+        .unwrap()
+        .to_value();
+    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 1);
+    assert_eq!(list["result"]["tools"][0]["name"], "conversation_delete");
+    assert_eq!(list["result"]["projection"]["mode"], "top_k");
+    assert_eq!(
+        list["result"]["projection"]["query"],
+        "delete a conversation"
+    );
+    assert_eq!(list["result"]["projection"]["limit"], 1);
+    assert_eq!(list["result"]["projection"]["catalogSize"], 4);
+    assert_eq!(list["result"]["projection"]["semanticRerank"], true);
+    assert!(list["result"]["projection"]["total"].as_u64().unwrap() >= 2);
+
+    // The same request without a query is the compatibility switch: the
+    // caller gets the traditional full catalog.
+    let full_list = projected
+        .handle(
+            &session,
+            &caller,
+            McpMessage::request(4_i64, "tools/list", Some(Map::new())).unwrap(),
+        )
+        .unwrap()
+        .to_value();
+    assert_eq!(full_list["result"]["tools"].as_array().unwrap().len(), 4);
+    assert!(full_list["result"].get("projection").is_none());
+
+    // A projected entry is complete and callable, and an unprojected entry
+    // is still callable because projection only shapes tools/list.
+    for (id, name) in [(5_i64, "conversation_delete"), (6_i64, "email_send")] {
+        let called = projected
+            .handle(
+                &session,
+                &caller,
+                McpMessage::request(
+                    id,
+                    "tools/call",
+                    Some(object(serde_json::json!({
+                        "name":name,
+                        "arguments":{}
+                    }))),
+                )
+                .unwrap(),
+            )
+            .unwrap()
+            .to_value();
+        assert_eq!(called["result"]["structuredContent"]["tool"], name);
+    }
+}
+
+#[test]
+fn top_k_projection_rejects_malformed_and_oversized_requests() {
+    let engine = search_engine_with(ToolProjection::TopK { limit: 3 });
+    let session = McpSessionState::default();
+    let caller = initialize_search_session(&engine, &session);
+    let over_long = "x".repeat(MAX_SEARCH_QUERY_BYTES + 1);
+    for (offset, params) in [
+        serde_json::json!({"query":""}),
+        serde_json::json!({"query":"   "}),
+        serde_json::json!({"query":7}),
+        serde_json::json!({"query":"file","limit":0}),
+        serde_json::json!({"query":"file","limit":4}),
+        serde_json::json!({"query":"file","limit":1.5}),
+        serde_json::json!({"limit":2}),
+        serde_json::json!({"query":"file","cursor":"next"}),
+        serde_json::json!({"query":"file","unexpected":true}),
+        serde_json::json!({"query":"file","_meta":"no"}),
+        serde_json::json!({"query":over_long}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let response = engine
+            .handle(
+                &session,
+                &caller,
+                McpMessage::request(
+                    10_i64 + offset as i64,
+                    "tools/list",
+                    Some(object(params.clone())),
+                )
+                .unwrap(),
+            )
+            .unwrap()
+            .to_value();
+        assert_eq!(
+            response["error"]["code"], -32602,
+            "malformed projected tools/list params must be refused: {params}"
+        );
+    }
+}
+
+#[test]
+fn an_invalid_top_k_bound_refuses_engine_construction() {
+    for limit in [0, MAX_SEARCH_LIMIT + 1] {
+        let error = McpServerEngine::new(
+            McpServerDefinition {
+                protocol_revision: "2025-06-18",
+                compatible_protocol_revisions: &[],
+                server_name: "search-fixture",
+                server_version: "1.0.0",
+                max_message_bytes: MAX_MCP_FRAME_BYTES,
+            },
+            SearchApp {
+                projection: ToolProjection::TopK { limit },
+            },
+        )
+        .map(|_| ())
+        .expect_err("an out-of-range projection must not serve");
+        assert_eq!(error.to_string(), "mcp_tool_projection_invalid");
+    }
 }

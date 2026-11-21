@@ -5,13 +5,16 @@
 //! control-channel tool names, a native backend spec and an ordered tool
 //! catalog of closed input schemas. Service-wide `[[context]]` tables declare
 //! the caller-context channel (environment variable → loopback header →
-//! caller-scope attribute).
+//! caller-scope attribute). The optional `[server] projection = "top_k"`
+//! switch enables query-bearing `tools/list` schema projection; omitting it
+//! (or `projection = "full"`) keeps the traditional complete list.
 
 use crate::application::{
     COMPATIBLE_PROTOCOL_REVISIONS, Dispatcher, MAX_MCP_FRAME_BYTES, PROTOCOL_REVISION,
 };
 use crate::backend::{NativeBackend, NativeSpec, REQUEST_PLACEHOLDER};
 use crate::registry::{ContextField, Registration, ToolSpec};
+use crate::search::{DEFAULT_PROJECTION_LIMIT, MAX_SEARCH_LIMIT, ToolProjection};
 use crate::{McpServerDefinition, Registry};
 use anyhow::{Result, anyhow, ensure};
 use serde::Deserialize;
@@ -25,6 +28,20 @@ use std::path::Path;
 struct ServerTable {
     name: Option<String>,
     version: Option<String>,
+    /// `full` (the default) serves the traditional complete catalog;
+    /// `top_k` enables query-bearing `tools/list` projection.
+    #[serde(default)]
+    projection: ProjectionTable,
+    /// Projection size, and the caller's upper bound in `top_k` mode.
+    top_k: Option<usize>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+enum ProjectionTable {
+    #[default]
+    Full,
+    TopK,
 }
 
 #[derive(Debug, Deserialize)]
@@ -145,7 +162,8 @@ fn build(file: &ServicesFile) -> Result<(Dispatcher, McpServerDefinition, Vec<Co
             NativeBackend::new(backend)?,
         )?);
     }
-    let dispatcher = Dispatcher::new(Registry::new(registrations)?);
+    let dispatcher = Dispatcher::new(Registry::new(registrations)?)
+        .with_tool_projection(tool_projection(file.server.as_ref())?);
 
     // The server definition borrows 'static strings by design; the deployed
     // identity lives for the rest of this process, so it is interned once
@@ -172,6 +190,27 @@ fn build(file: &ServicesFile) -> Result<(Dispatcher, McpServerDefinition, Vec<Co
         max_message_bytes: MAX_MCP_FRAME_BYTES,
     };
     Ok((dispatcher, definition, file.context.clone()))
+}
+
+/// Resolve the deployment's `tools/list` projection. A configured `top_k`
+/// outside the search bound is a startup defect even in `full` mode, so a
+/// typo can never sit silently in a file until someone flips the switch.
+fn tool_projection(server: Option<&ServerTable>) -> Result<ToolProjection> {
+    let Some(server) = server else {
+        return Ok(ToolProjection::Full);
+    };
+    if let Some(limit) = server.top_k {
+        ensure!(
+            (1..=MAX_SEARCH_LIMIT).contains(&limit),
+            "flr_projection_limit_invalid"
+        );
+    }
+    match server.projection {
+        ProjectionTable::Full => Ok(ToolProjection::Full),
+        ProjectionTable::TopK => Ok(ToolProjection::TopK {
+            limit: server.top_k.unwrap_or(DEFAULT_PROJECTION_LIMIT),
+        }),
+    }
 }
 
 impl BackendTable {
@@ -261,9 +300,65 @@ input_schema = {type = "object", additionalProperties = false, properties = {}, 
         let (dispatcher, definition, context) = build(&file).unwrap();
         assert_eq!(dispatcher.caller_providers(), vec!["codex"]);
         assert_eq!(dispatcher.catalog_names(), vec!["alpha_tool"]);
+        assert_eq!(dispatcher.tool_projection(), ToolProjection::Full);
         assert_eq!(definition.server_name, "flr");
         assert_eq!(definition.protocol_revision, "2025-06-18");
         assert!(context.is_empty());
+    }
+
+    #[test]
+    fn projection_settings_select_top_k_or_the_traditional_full_list() {
+        let config = |settings: &str| {
+            format!(
+                r#"{settings}
+[[service]]
+name = "alpha"
+callers = ["codex"]
+[service.backend]
+program = "a"
+protocol = "flr.stdio.v1"
+invoke = ["{{request}}"]
+[[service.tools]]
+name = "alpha_tool"
+input_schema = {{type = "object", additionalProperties = false, properties = {{}}, required = []}}
+"#
+            )
+        };
+        let projection =
+            |settings: &str| build(&file(&config(settings))).unwrap().0.tool_projection();
+
+        // Omitted or explicit "full" is the traditional complete list.
+        assert_eq!(projection("[server]\nname = \"flr\""), ToolProjection::Full);
+        assert_eq!(
+            projection("[server]\nprojection = \"full\"\ntop_k = 9"),
+            ToolProjection::Full
+        );
+        // Top-K defaults to ten and honours an explicit smaller bound.
+        assert_eq!(
+            projection("[server]\nprojection = \"top_k\""),
+            ToolProjection::TopK {
+                limit: DEFAULT_PROJECTION_LIMIT
+            }
+        );
+        assert_eq!(
+            projection("[server]\nprojection = \"top_k\"\ntop_k = 7"),
+            ToolProjection::TopK { limit: 7 }
+        );
+
+        // An out-of-range bound is a startup defect regardless of mode.
+        for bad in ["0", "101"] {
+            let error = build(&file(&config(&format!(
+                "[server]\nprojection = \"top_k\"\ntop_k = {bad}"
+            ))))
+            .map(|_| ())
+            .expect_err("an invalid projection bound must refuse startup");
+            assert_eq!(error.to_string(), "flr_projection_limit_invalid");
+        }
+        assert!(
+            toml::from_str::<ServicesFile>(&config("[server]\nprojection = \"sometimes\""))
+                .is_err(),
+            "an unknown projection mode is not guessed"
+        );
     }
 
     #[test]

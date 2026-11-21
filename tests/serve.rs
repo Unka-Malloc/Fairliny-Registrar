@@ -4,8 +4,8 @@
 //! services; every backend session is the deterministic `flr-stub-backend`
 //! fixture — an echo responder with no tools, no network and no agent. The
 //! proofs cover the union catalog, per-registration caller admission, the
-//! reserved control channel, connector reload behaviour and lifecycle
-//! custody, never a real Agent conversation.
+//! reserved control channel, tool search, Top-K schema projection, connector
+//! reload behaviour and lifecycle custody, never a real Agent conversation.
 
 #![cfg(unix)]
 
@@ -596,6 +596,138 @@ version = "0.1.0"
         called["result"]["structuredContent"]["request"]["name"],
         "fixture_conversation_delete"
     );
+
+    drop(input);
+    assert!(connector.wait().unwrap().success());
+    assert_eq!(fixture.lifecycle("stop")["state"], "stopped");
+}
+
+#[test]
+fn top_k_projection_cuts_the_listed_schema_volume_with_100_plus_tools() {
+    // 108 declared tools: five conversation-matching operations, two other
+    // intent tools and a field of 101 inventory noise. The full catalog is
+    // the context cost a cold caller would otherwise pay; the projected list
+    // must carry only the relevant schemas while every catalog entry stays
+    // callable.
+    let mut tools = String::new();
+    for (name, description) in [
+        (
+            "fixture_conversation_delete",
+            "Delete a conversation and all of its messages",
+        ),
+        (
+            "fixture_conversation_list",
+            "List every conversation in the workspace",
+        ),
+        (
+            "fixture_conversation_archive",
+            "Archive a conversation for later retrieval",
+        ),
+        (
+            "fixture_conversation_export",
+            "Export a conversation transcript",
+        ),
+        (
+            "fixture_conversation_pin",
+            "Pin a conversation to the top of the workspace",
+        ),
+        ("fixture_email_send", "Send an email message to a recipient"),
+        ("fixture_file_read", "Read a local file from disk"),
+    ] {
+        tools.push_str(&described_tool(name, description, false));
+    }
+    for number in 0..101 {
+        tools.push_str(&described_tool(
+            &format!("fixture_inventory_{number:03}"),
+            "Synthetic inventory bookkeeping operation for unrelated records",
+            false,
+        ));
+    }
+    let fixture = Fixture::with_config(Some(format!(
+        r#"[server]
+name = "projecting"
+version = "0.1.0"
+projection = "top_k"
+top_k = 5
+
+{alpha}
+"#,
+        alpha = service_block("alpha", r#""fixture""#, "", &tools),
+    )));
+    assert_eq!(fixture.lifecycle("start")["state"], "running");
+    let mut connector = fixture.connector("fixture");
+    let mut input = connector.stdin.take().unwrap();
+    let mut output = BufReader::new(connector.stdout.take().unwrap());
+    let initialized = initialize(&mut input, &mut output);
+    assert_eq!(
+        initialized["result"]["capabilities"]["tools"]["projection"]["mode"],
+        "top_k"
+    );
+    assert_eq!(
+        initialized["result"]["capabilities"]["tools"]["projection"]["limit"],
+        5
+    );
+
+    // The compatibility switch: no query still returns every declared tool.
+    let full = exchange(
+        &mut input,
+        &mut output,
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}),
+    );
+    assert_eq!(full["result"]["tools"].as_array().unwrap().len(), 108);
+
+    let projected = exchange(
+        &mut input,
+        &mut output,
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/list",
+               "params":{"query":"delete a conversation","limit":5}}),
+    );
+    let returned = projected["result"]["tools"].as_array().unwrap();
+    assert_eq!(
+        returned.len(),
+        5,
+        "the configured top_k must bound the projected schemas"
+    );
+    assert_eq!(returned[0]["name"], "fixture_conversation_delete");
+    assert!(
+        returned
+            .iter()
+            .all(|tool| tool["name"] != "fixture_email_send"),
+        "unrelated tools must not enter the projected schemas"
+    );
+    assert_eq!(projected["result"]["projection"]["mode"], "top_k");
+    assert_eq!(projected["result"]["projection"]["total"], 5);
+    assert_eq!(projected["result"]["projection"]["catalogSize"], 108);
+    assert_eq!(projected["result"]["projection"]["semanticRerank"], true);
+
+    // Raw serialized bytes are a stable proxy for the context the caller
+    // must carry: a 5-of-108 projection must be dramatically smaller than
+    // the full list, not merely a little shorter.
+    let full_bytes = serde_json::to_vec(&full["result"]).unwrap().len();
+    let projected_bytes = serde_json::to_vec(&projected["result"]).unwrap().len();
+    assert!(
+        projected_bytes * 5 < full_bytes,
+        "projection must cut the listed schema volume by more than 5x: \
+         full={full_bytes} projected={projected_bytes}"
+    );
+
+    // The projected entry executes normally through the same connector, and
+    // an entry omitted from the projection remains callable.
+    for (id, name) in [
+        (4_i64, "fixture_conversation_delete"),
+        (5_i64, "fixture_inventory_000"),
+    ] {
+        let called = exchange(
+            &mut input,
+            &mut output,
+            json!({"jsonrpc":"2.0","id":id,"method":"tools/call",
+                   "params":{"name":name,"arguments":{"text":"x"}}}),
+        );
+        assert_eq!(
+            called["result"]["structuredContent"]["request"]["name"], name,
+            "a catalog entry must stay callable regardless of projection"
+        );
+    }
 
     drop(input);
     assert!(connector.wait().unwrap().success());

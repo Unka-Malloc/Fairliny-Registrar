@@ -10,14 +10,41 @@
 //! receives only the tools that can satisfy the intent — complete catalog
 //! entries, callable as-is — and never has to place the whole union catalog
 //! in its context first.
+//!
+//! [`ToolSearchIndex::search`] is the raw BM25 ranking;
+//! [`ToolSearchIndex::search_reranked`] layers a lightweight, local semantic
+//! pass on the BM25 candidates. The pass is a character-trigram cosine over
+//! stopword-filtered tokens — no model, network or host vocabulary — so it
+//! captures morphological and typo proximity while staying deterministic and
+//! cheap enough to run per request.
 
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 /// Results returned when the caller does not ask for a bound.
 pub const DEFAULT_SEARCH_LIMIT: usize = 10;
 /// Upper bound on `limit`; a caller cannot ask for more than this per query.
 pub const MAX_SEARCH_LIMIT: usize = 100;
+/// Default size of a `tools/list` Top-K projection.
+pub const DEFAULT_PROJECTION_LIMIT: usize = 10;
+
+/// How `tools/list` projects the served catalog.
+///
+/// Every deployment starts in [`ToolProjection::Full`] — the traditional
+/// full catalog — so an existing client sees no change. A host opts into
+/// on-demand projection explicitly; even then a query-less `tools/list`
+/// still returns the full catalog, and an entry omitted from a projection
+/// remains callable through `tools/call`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ToolProjection {
+    /// The traditional full list: every catalog entry, unchanged.
+    #[default]
+    Full,
+    /// A `tools/list` request carrying a `query` returns only its top `limit`
+    /// scored entries, complete and callable.
+    TopK { limit: usize },
+}
+
 /// Upper bound on the query text; a longer intent string is refused rather
 /// than truncated, so a typo cannot silently change retrieval.
 pub const MAX_SEARCH_QUERY_BYTES: usize = 1024;
@@ -29,6 +56,17 @@ const BM25_B: f64 = 0.75;
 const NAME_WEIGHT: u32 = 3;
 const DESCRIPTION_WEIGHT: u32 = 2;
 const SCHEMA_WEIGHT: u32 = 1;
+
+/// How much the semantic pass can move a candidate relative to its
+/// normalized BM25 score. Kept below 1 so relevance remains the primary
+/// signal, while a candidate that is clearly nearer the intent can still
+/// overtake a slightly stronger raw term-frequency match.
+const SEMANTIC_RERANK_WEIGHT: f64 = 0.85;
+/// Reranking needs a wider candidate net than the answer itself, or a
+/// lower-BM25 row that semantically matches the intent could never be
+/// promoted. The candidate bound stays under [`MAX_SEARCH_LIMIT`].
+const RERANK_CANDIDATES_PER_HIT: usize = 4;
+const RERANK_CANDIDATE_FLOOR: usize = 16;
 
 /// Stable English function words that carry no retrieval signal. Removing
 /// them keeps conversational intent ("what tool can delete a conversation?")
@@ -64,6 +102,41 @@ pub struct ToolSearchIndex {
 struct Document {
     frequencies: HashMap<String, u32>,
     length: u32,
+    semantics: SemanticVector,
+}
+
+/// A unit-normalized bag of padded character trigrams. Stored per document so
+/// a rerank only does a dot product; the vector is also small enough that
+/// 100+ tools stay a few hundred kilobytes at most.
+#[derive(Debug, Default)]
+struct SemanticVector {
+    counts: BTreeMap<String, u32>,
+    norm: f64,
+}
+
+impl SemanticVector {
+    fn finalize(counts: BTreeMap<String, u32>) -> Self {
+        let norm = counts
+            .values()
+            .map(|count| f64::from(*count).powi(2))
+            .sum::<f64>()
+            .sqrt();
+        Self { counts, norm }
+    }
+
+    fn cosine(&self, other: &Self) -> f64 {
+        if self.norm == 0.0 || other.norm == 0.0 {
+            return 0.0;
+        }
+        self.counts
+            .iter()
+            .filter_map(|(feature, count)| {
+                let other = f64::from(*other.counts.get(feature)?);
+                Some(f64::from(*count) * other)
+            })
+            .sum::<f64>()
+            / (self.norm * other.norm)
+    }
 }
 
 impl ToolSearchIndex {
@@ -152,6 +225,66 @@ impl ToolSearchIndex {
         matches.truncate(limit.min(MAX_SEARCH_LIMIT));
         SearchResults { total, matches }
     }
+
+    /// Rerank the BM25 candidate set with a lightweight local semantic
+    /// signal: cosine similarity between the padded character trigrams of
+    /// the query and each candidate's indexed fields. Character trigrams
+    /// capture morphology and small typos (`delete`/`deletion`,
+    /// `conversaton`/`conversation`) without a model, network call or
+    /// language-specific word list.
+    ///
+    /// The returned `score` is the normalized BM25 score plus the weighted
+    /// semantic similarity; `total` still counts every BM25-positive row, so
+    /// a caller keeps the "top subset of N relevant" distinction. Ties keep
+    /// declaration order, making repeated queries deterministic.
+    pub fn search_reranked(&self, query: &str, limit: usize) -> SearchResults {
+        let limit = limit.clamp(1, MAX_SEARCH_LIMIT);
+        let candidate_limit = limit
+            .saturating_mul(RERANK_CANDIDATES_PER_HIT)
+            .saturating_add(RERANK_CANDIDATE_FLOOR)
+            .clamp(limit, MAX_SEARCH_LIMIT);
+        let candidates = self.search(query, candidate_limit);
+        let mut terms = query_terms(query);
+        terms.sort();
+        terms.dedup();
+        let mut counts = BTreeMap::new();
+        for term in &terms {
+            add_semantic_features(&mut counts, term, 1);
+        }
+        let query_semantics = SemanticVector::finalize(counts);
+        let strongest = candidates
+            .matches
+            .iter()
+            .map(|hit| hit.score)
+            .fold(0.0, f64::max);
+        let mut matches = candidates
+            .matches
+            .into_iter()
+            .map(|hit| {
+                let normalized = if strongest > 0.0 {
+                    hit.score / strongest
+                } else {
+                    0.0
+                };
+                let semantic = query_semantics.cosine(&self.documents[hit.index].semantics);
+                ToolMatch {
+                    index: hit.index,
+                    score: normalized + SEMANTIC_RERANK_WEIGHT * semantic,
+                }
+            })
+            .collect::<Vec<_>>();
+        matches.sort_by(|left, right| {
+            right
+                .score
+                .total_cmp(&left.score)
+                .then_with(|| left.index.cmp(&right.index))
+        });
+        matches.truncate(limit);
+        SearchResults {
+            total: candidates.total,
+            matches,
+        }
+    }
 }
 
 impl Default for ToolSearchIndex {
@@ -163,16 +296,30 @@ impl Default for ToolSearchIndex {
 fn document(entry: &Value) -> Document {
     let mut frequencies = HashMap::new();
     let mut length = 0_u32;
+    let mut semantics = BTreeMap::new();
     if let Some(name) = entry.get("name").and_then(Value::as_str) {
-        add_text(&mut frequencies, &mut length, name, NAME_WEIGHT);
+        add_text(
+            &mut frequencies,
+            &mut length,
+            &mut semantics,
+            name,
+            NAME_WEIGHT,
+        );
     }
     if let Some(title) = entry.get("title").and_then(Value::as_str) {
-        add_text(&mut frequencies, &mut length, title, DESCRIPTION_WEIGHT);
+        add_text(
+            &mut frequencies,
+            &mut length,
+            &mut semantics,
+            title,
+            DESCRIPTION_WEIGHT,
+        );
     }
     if let Some(description) = entry.get("description").and_then(Value::as_str) {
         add_text(
             &mut frequencies,
             &mut length,
+            &mut semantics,
             description,
             DESCRIPTION_WEIGHT,
         );
@@ -180,21 +327,35 @@ fn document(entry: &Value) -> Document {
     if let Some(schema) = entry.get("inputSchema") {
         let mut terms = Vec::new();
         collect_schema_terms(schema, &mut terms);
-        add_terms(&mut frequencies, &mut length, terms, SCHEMA_WEIGHT);
+        add_terms(
+            &mut frequencies,
+            &mut length,
+            &mut semantics,
+            terms,
+            SCHEMA_WEIGHT,
+        );
     }
     Document {
         frequencies,
         length,
+        semantics: SemanticVector::finalize(semantics),
     }
 }
 
-fn add_text(frequencies: &mut HashMap<String, u32>, length: &mut u32, text: &str, weight: u32) {
-    add_terms(frequencies, length, tokenize(text), weight);
+fn add_text(
+    frequencies: &mut HashMap<String, u32>,
+    length: &mut u32,
+    semantics: &mut BTreeMap<String, u32>,
+    text: &str,
+    weight: u32,
+) {
+    add_terms(frequencies, length, semantics, tokenize(text), weight);
 }
 
 fn add_terms(
     frequencies: &mut HashMap<String, u32>,
     length: &mut u32,
+    semantics: &mut BTreeMap<String, u32>,
     terms: Vec<String>,
     weight: u32,
 ) {
@@ -202,8 +363,28 @@ fn add_terms(
         if is_stopword(&term) {
             continue;
         }
-        *frequencies.entry(term).or_default() += weight;
+        *frequencies.entry(term.clone()).or_default() += weight;
         *length += weight;
+        add_semantic_features(semantics, &term, weight);
+    }
+}
+
+/// A term's semantic signature: padded character trigrams. Short terms keep
+/// one whole-token feature so they do not vanish; CJK bigram tokens become
+/// exact-ish features instead of being re-split into meaningless pieces.
+fn add_semantic_features(counts: &mut BTreeMap<String, u32>, term: &str, weight: u32) {
+    let characters = term.chars().collect::<Vec<_>>();
+    if characters.len() < 3 {
+        *counts.entry(format!("<{term}>")).or_default() += weight;
+        return;
+    }
+    let mut padded = String::with_capacity(term.len() + 2);
+    padded.push('<');
+    padded.push_str(term);
+    padded.push('>');
+    let characters = padded.chars().collect::<Vec<_>>();
+    for window in characters.windows(3) {
+        *counts.entry(window.iter().collect()).or_default() += weight;
     }
 }
 
@@ -571,5 +752,65 @@ mod tests {
         assert!(index.search("", 5).matches.is_empty());
         assert_eq!(ToolSearchIndex::default().len(), 0);
         assert!(ToolSearchIndex::default().is_empty());
+    }
+
+    #[test]
+    fn semantic_rerank_promotes_the_typo_related_candidate() {
+        let catalog = vec![
+            tool("file_remove", "Remove a local file from disk"),
+            tool(
+                "conversation_delete",
+                "Remove a conversation and all of its messages",
+            ),
+            tool("inventory_count", "Count inventory records"),
+        ];
+        let index = ToolSearchIndex::build(&catalog);
+
+        // BM25 only sees the exact "remove" term; the mis-typed
+        // "conversaton" carries no weight, so the shorter file tool wins on
+        // term frequency.
+        let raw = index.search("conversaton remove", 2);
+        assert_eq!(raw.total, 2);
+        assert_eq!(names(&catalog, &raw)[0], "file_remove");
+
+        // The semantic pass reads the character overlap between
+        // "conversaton" and "conversation" and promotes the intended tool,
+        // while preserving the positive-match count and the caller's bound.
+        let reranked = index.search_reranked("conversaton remove", 2);
+        assert_eq!(reranked.total, 2);
+        assert_eq!(reranked.matches.len(), 2);
+        assert_eq!(names(&catalog, &reranked)[0], "conversation_delete");
+        assert_eq!(
+            names(&catalog, &index.search_reranked("conversaton remove", 1)),
+            vec!["conversation_delete"]
+        );
+    }
+
+    #[test]
+    fn semantic_rerank_handles_wide_text_and_stays_deterministic() {
+        let catalog = vec![
+            tool("conversation_delete", "删除一个会话以及所有消息"),
+            tool("file_delete", "删除一个本地文件"),
+        ];
+        let index = ToolSearchIndex::build(&catalog);
+        let reranked = index.search_reranked("删除会话", 1);
+        assert_eq!(names(&catalog, &reranked), vec!["conversation_delete"]);
+
+        // Two byte-identical entries tie on both signals; declaration order
+        // decides, so repeated projections are stable.
+        let tied = vec![
+            tool("remove", "Remove a conversation"),
+            tool("remove", "Remove a conversation"),
+        ];
+        let tied_index = ToolSearchIndex::build(&tied);
+        assert_eq!(
+            names(&tied, &tied_index.search_reranked("remove conversation", 1)),
+            vec!["remove"]
+        );
+        assert_eq!(
+            tied_index.search_reranked("remove conversation", 1).matches[0].index,
+            0
+        );
+        assert!(index.search_reranked("", 2).matches.is_empty());
     }
 }

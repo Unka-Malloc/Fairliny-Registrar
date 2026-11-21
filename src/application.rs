@@ -7,6 +7,7 @@
 //! call is admitted only against the *owning* registration's list.
 
 use crate::registry::{CallerContext, Registry};
+use crate::search::ToolProjection;
 use crate::{McpApplication, McpApplicationError, McpToolCallContext};
 use anyhow::Result;
 use serde_json::{Map, Value};
@@ -31,13 +32,26 @@ pub fn supports_protocol_revision(revision: &str) -> bool {
 #[derive(Clone)]
 pub struct Dispatcher {
     registry: Arc<Registry>,
+    projection: ToolProjection,
 }
 
 impl Dispatcher {
     pub fn new(registry: Registry) -> Self {
         Self {
             registry: Arc::new(registry),
+            projection: ToolProjection::Full,
         }
+    }
+
+    /// Opt into on-demand `tools/list` projection. The full list remains the
+    /// default, and even in Top-K mode a query-less list returns every entry.
+    pub fn with_tool_projection(mut self, projection: ToolProjection) -> Self {
+        self.projection = projection;
+        self
+    }
+
+    pub fn tool_projection(&self) -> ToolProjection {
+        self.projection
     }
 
     /// Assemble the dispatcher from already-built registrations.
@@ -82,6 +96,10 @@ impl McpApplication for Dispatcher {
 
     fn has_tool(&self, name: &str) -> bool {
         self.registry.has_tool(name)
+    }
+
+    fn tool_projection(&self) -> ToolProjection {
+        self.projection
     }
 
     fn validate_tool_arguments(&self, name: &str, arguments: &Map<String, Value>) -> bool {

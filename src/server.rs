@@ -1,6 +1,6 @@
 use super::{McpMessage, McpRequestId, decode_stdio_line, encode_stdio_line};
 use crate::search::{
-    DEFAULT_SEARCH_LIMIT, MAX_SEARCH_LIMIT, MAX_SEARCH_QUERY_BYTES, ToolSearchIndex,
+    DEFAULT_SEARCH_LIMIT, MAX_SEARCH_LIMIT, MAX_SEARCH_QUERY_BYTES, ToolProjection, ToolSearchIndex,
 };
 use anyhow::{Result, anyhow};
 use serde_json::{Map, Value, json};
@@ -103,6 +103,13 @@ pub trait McpApplication: Send + Sync {
             .iter()
             .any(|tool| tool.get("name").and_then(Value::as_str) == Some(name))
     }
+    /// How `tools/list` projects the catalog. The default is the traditional
+    /// full list; a deployment opts into Top-K projection explicitly, and
+    /// even then a query-less `tools/list` still returns every entry while
+    /// every omitted entry remains callable.
+    fn tool_projection(&self) -> ToolProjection {
+        ToolProjection::Full
+    }
     fn validate_tool_arguments(&self, name: &str, arguments: &Map<String, Value>) -> bool;
     fn call_tool(
         &self,
@@ -173,6 +180,7 @@ pub struct McpServerEngine<A> {
     /// The catalog snapshot `tools/list` serves and `tools/search` indexes.
     catalog: Vec<Value>,
     search: ToolSearchIndex,
+    projection: ToolProjection,
 }
 
 impl<A> McpServerEngine<A>
@@ -197,12 +205,19 @@ where
             return Err(anyhow!("mcp_server_definition_invalid"));
         }
         let catalog = application.tool_catalog();
+        let projection = application.tool_projection();
+        if let ToolProjection::TopK { limit } = projection
+            && !(1..=MAX_SEARCH_LIMIT).contains(&limit)
+        {
+            return Err(anyhow!("mcp_tool_projection_invalid"));
+        }
         let search = ToolSearchIndex::build(&catalog);
         Ok(Self {
             definition,
             application,
             catalog,
             search,
+            projection,
         })
     }
 
@@ -256,12 +271,7 @@ where
             "tools/list" if !session.initialized() => {
                 rpc_error(Some(id), -32002, "Server not initialized", None)
             }
-            "tools/list" if params.as_ref().is_none_or(list_tools_params) => {
-                let mut result = Map::new();
-                result.insert("tools".to_owned(), Value::Array(self.catalog.clone()));
-                McpMessage::success(id, result)
-            }
-            "tools/list" => rpc_error(Some(id), -32602, "Invalid params", None),
+            "tools/list" => self.list_tools(id, params),
             "tools/search" if !session.initialized() => {
                 rpc_error(Some(id), -32002, "Server not initialized", None)
             }
@@ -303,9 +313,20 @@ where
         }
         let negotiated_revision = negotiated_revision.expect("validated protocol revision");
         session.initialize(negotiated_revision);
+        let tools_capability = match self.projection {
+            ToolProjection::Full => json!({"listChanged": false}),
+            ToolProjection::TopK { limit } => json!({
+                "listChanged": false,
+                "projection": {
+                    "mode": "top_k",
+                    "limit": limit,
+                    "semanticRerank": true,
+                }
+            }),
+        };
         let result = json!({
             "protocolVersion": negotiated_revision,
-            "capabilities": {"tools": {"listChanged": false}},
+            "capabilities": {"tools": tools_capability},
             "serverInfo": {
                 "name": self.definition.server_name,
                 "version": self.definition.server_version,
@@ -314,11 +335,61 @@ where
         McpMessage::success(id, result.as_object().cloned().unwrap_or_default())
     }
 
-    /// `tools/search` — a local BM25 lookup over the same catalog snapshot
-    /// `tools/list` serves. The result carries complete tool entries, so a
-    /// caller can call a match directly without ever listing the whole
-    /// catalog first. `matches` exposes the raw ranking for callers that
-    /// want to project or rerank on top of it.
+    /// `tools/list` — the full catalog by default. When the deployment opted
+    /// into Top-K projection, a request that carries an intent `query`
+    /// returns only the ranked subset (complete entries, callable as-is) and
+    /// reports the projection metadata alongside it. A query-less request
+    /// still returns the traditional full list, so a client that does not
+    /// know the extension keeps working.
+    fn list_tools(&self, id: McpRequestId, params: Option<Map<String, Value>>) -> McpMessage {
+        let params = params.unwrap_or_default();
+        let projection = match self.projection {
+            ToolProjection::Full => None,
+            ToolProjection::TopK { limit } => params
+                .get("query")
+                .and_then(Value::as_str)
+                .map(|query| (query.to_owned(), limit)),
+        };
+        let Some((query, cap)) = projection else {
+            if !list_tools_params(&params) {
+                return rpc_error(Some(id), -32602, "Invalid params", None);
+            }
+            let mut result = Map::new();
+            result.insert("tools".to_owned(), Value::Array(self.catalog.clone()));
+            return McpMessage::success(id, result);
+        };
+        if !projected_list_params(&params, cap) {
+            return rpc_error(Some(id), -32602, "Invalid params", None);
+        }
+        let limit = params
+            .get("limit")
+            .and_then(Value::as_u64)
+            .map_or(cap, |limit| limit as usize);
+        let found = self.search.search_reranked(&query, limit);
+        let tools = found
+            .matches
+            .iter()
+            .filter_map(|hit| self.catalog.get(hit.index).cloned())
+            .collect::<Vec<_>>();
+        let result = json!({
+            "tools": tools,
+            "projection": {
+                "mode": "top_k",
+                "query": query,
+                "limit": limit,
+                "total": found.total,
+                "catalogSize": self.catalog.len(),
+                "semanticRerank": true,
+            }
+        });
+        McpMessage::success(id, result.as_object().cloned().unwrap_or_default())
+    }
+
+    /// `tools/search` — a local lookup over the same catalog snapshot
+    /// `tools/list` serves. BM25 candidates are reranked by the lightweight
+    /// semantic pass, then returned as complete tool entries, so a caller can
+    /// call a match directly without ever listing the whole catalog first.
+    /// `matches` exposes the final blended ranking.
     fn search_tools(&self, id: McpRequestId, params: Option<Map<String, Value>>) -> McpMessage {
         let Some(params) = params.filter(search_tools_params) else {
             return rpc_error(Some(id), -32602, "Invalid params", None);
@@ -331,7 +402,7 @@ where
             .get("limit")
             .and_then(Value::as_u64)
             .unwrap_or(DEFAULT_SEARCH_LIMIT as u64) as usize;
-        let found = self.search.search(query, limit);
+        let found = self.search.search_reranked(query, limit);
         let tools = found
             .matches
             .iter()
@@ -349,6 +420,7 @@ where
             "query": query,
             "limit": limit,
             "total": found.total,
+            "semanticRerank": true,
             "tools": tools,
             "matches": matches,
         });
@@ -454,6 +526,26 @@ fn search_tools_params(params: &Map<String, Value>) -> bool {
             limit
                 .as_u64()
                 .is_some_and(|limit| (1..=MAX_SEARCH_LIMIT as u64).contains(&limit))
+        })
+        && valid_metadata(params)
+}
+
+/// A projected `tools/list`: the intent query plus an optional bound no larger
+/// than the deployment's configured Top-K. Cursor paging belongs to the full
+/// catalog — a projection is recomputed per intent, so a cursor would name a
+/// row the caller never asked to page.
+fn projected_list_params(params: &Map<String, Value>, cap: usize) -> bool {
+    params
+        .keys()
+        .all(|key| matches!(key.as_str(), "query" | "limit" | "_meta"))
+        && params
+            .get("query")
+            .and_then(Value::as_str)
+            .is_some_and(|query| !query.trim().is_empty() && query.len() <= MAX_SEARCH_QUERY_BYTES)
+        && params.get("limit").is_none_or(|limit| {
+            limit
+                .as_u64()
+                .is_some_and(|limit| (1..=cap as u64).contains(&limit))
         })
         && valid_metadata(params)
 }
