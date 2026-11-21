@@ -193,41 +193,45 @@ fn start(config: &Path) -> Result<Value> {
         thread::sleep(Duration::from_millis(25));
     }
 }
-/// One control-stop exchange: the request is fixed and the reply needs
-/// only its status code. The proven peer may drain before answering, so
-/// the wait itself carries no deadline — the bound lives on the
-/// generation proof that precedes this exchange. `None` is a dead
-/// transport or an unreadable answer, both of which the caller resolves
-/// through the lease/stale rules.
-fn control_stop(port: u16, control_token: &str) -> Option<u16> {
-    let request = format!(
-        "POST /control/stop HTTP/1.1\r\nhost: 127.0.0.1:{port}\r\nauthorization: Bearer {control_token}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
-    );
-    transport::control_exchange(port, &request, None).map(|(status, _)| status)
-}
-
 fn stop() -> Result<Value> {
-    // Wait for the owned generation to publish, then pin the exchange to
-    // it: a refused stop is owed to the generation that refused it, never
-    // retargeted at a replacement that acquired the state root later.
+    // Wait for the owned generation to publish and prove itself, then pin
+    // the exchange to it: a refused stop is owed to the generation that
+    // refused it, never retargeted at a replacement that acquired the
+    // state root later.
     let document = loop {
         match current() {
-            Some(document) => break document,
-            None if !service_lease_held() => return Ok(status()),
+            Some(document) => {
+                // The lease is the liveness oracle: check it before
+                // contacting what a possibly stale document names. A
+                // generation that already exited abandoned its port to
+                // any squatter, and no exchange is owed to a peer nobody
+                // owns.
+                if !service_lease_held() {
+                    clean_stale_generation(&document.generation);
+                    return Ok(status());
+                }
+                // Pin only the document the lease holder itself proves: a
+                // crashed generation's stale discovery can outlive it
+                // under a new holder that has not published yet, and
+                // pinning that stale document would complete the stop the
+                // moment the holder publishes — leaving the live service
+                // running. Only a document whose endpoint answers the
+                // generation proof belongs to the live holder; anything
+                // else waits for the holder's own publication to replace
+                // it.
+                if transport::prove_service_generation(&document.endpoint, &document.peer_key) {
+                    break document;
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
             // A service may hold its process lease while its listener is
             // starting and before it publishes discovery. Keep waiting for
             // the owned generation to become addressable or to exit.
+            None if !service_lease_held() => return Ok(status()),
             None => thread::sleep(Duration::from_millis(25)),
         }
     };
-    let Some(port) = transport::control_port(&document.endpoint) else {
-        return Err(anyhow!("mcp_state_invalid"));
-    };
     loop {
-        // The lease is the liveness oracle: check it before contacting
-        // what a possibly stale document names. A generation that already
-        // exited abandoned its port to any squatter, and no exchange is
-        // owed to a peer nobody owns.
         if !service_lease_held() {
             clean_stale_generation(&document.generation);
             return Ok(status());
@@ -238,17 +242,15 @@ fn stop() -> Result<Value> {
         if current().is_some_and(|now| now.generation != document.generation) {
             return Ok(status());
         }
-        // Prove the generation before the control token crosses: a peer
-        // that inherited the abandoned port answers nothing or answers
-        // wrong, and must never see the credential. A proof refusal is
-        // resynced through the same lease/stale rules as a transport
-        // failure — the token only goes to a peer that answered.
-        if !transport::prove_service_generation(&document.endpoint, &document.peer_key) {
-            thread::sleep(Duration::from_millis(25));
-            continue;
-        }
-        match control_stop(port, &document.control_token) {
-            Some(202) => break,
+        // The control token crosses only the connection the generation
+        // proved itself on — the bound exchange re-proves on its own
+        // socket, so a peer that inherited an abandoned port never sees
+        // the credential. While the reply waits, the lease watch is the
+        // generation-loss oracle: the moment the holder is definitively
+        // gone the exchange unblocks instead of hanging on a socket a
+        // squatter could keep open forever.
+        match transport::bound_control_stop(&document, &|| !service_lease_held()) {
+            transport::BoundControl::Answered(202) => break,
             // The proven peer refused the credential. That refusal is
             // final the moment the generation is confirmed unmoved — a
             // service's control token is fixed for its lifetime, so the
@@ -256,7 +258,7 @@ fn stop() -> Result<Value> {
             // on a fresh challenge before surfacing it: a 401 from a peer
             // that no longer proves as this generation is a foreign
             // answer, not the service's verdict.
-            Some(401) => {
+            transport::BoundControl::Answered(401) => {
                 if !service_lease_held() {
                     clean_stale_generation(&document.generation);
                     return Ok(status());
@@ -276,12 +278,14 @@ fn stop() -> Result<Value> {
                     _ => thread::sleep(Duration::from_millis(25)),
                 }
             }
-            // Any other outcome — a dead transport or a refused status —
-            // is not evidence the generation exited: the proven peer
-            // answers this well-formed stop only with 202, so a non-202 is
-            // a transient refusal or a foreign answer. Resolve it through
-            // the same lease/stale rules as a transport failure.
-            _ => {
+            // Any other outcome — a dead transport, a refused status, or
+            // the watch reporting the generation definitively lost — is
+            // not evidence the generation exited cleanly: the proven peer
+            // answers this well-formed stop only with 202, so anything
+            // else resolves through the same lease/stale rules.
+            transport::BoundControl::Answered(_)
+            | transport::BoundControl::Failed
+            | transport::BoundControl::Lost => {
                 if !service_lease_held() {
                     clean_stale_generation(&document.generation);
                     return Ok(status());
@@ -455,45 +459,50 @@ mod tests {
             move || {
                 for connection in listener.incoming() {
                     let mut stream = connection.expect("accept");
-                    let mut head = Vec::new();
-                    let mut buffer = [0u8; 4096];
-                    while !head.windows(4).any(|window| window == b"\r\n\r\n") {
-                        match stream.read(&mut buffer) {
-                            Ok(0) | Err(_) => break,
-                            Ok(count) => head.extend_from_slice(&buffer[..count]),
+                    // A bound exchange proves then stops on one socket: a
+                    // request asking keep-alive earns a follow-up read on
+                    // the same connection.
+                    while let Some(head) = read_request_head(&mut stream) {
+                        let keep_alive = head
+                            .split("\r\n")
+                            .any(|line| line.eq_ignore_ascii_case("connection: keep-alive"));
+                        let mut lines = head.split("\r\n");
+                        let mut request = lines.next().unwrap_or_default().split(' ');
+                        let (method, path) = (
+                            request.next().unwrap_or_default(),
+                            request.next().unwrap_or_default(),
+                        );
+                        let (status, body) = match (method, path) {
+                            ("GET", "/control/peer") => {
+                                let challenge = lines
+                                    .find_map(|line| line.strip_prefix("x-flr-peer-challenge: "))
+                                    .expect("challenge header")
+                                    .to_owned();
+                                ("200 OK", transport::peer_proof(&peer_key, &challenge))
+                            }
+                            ("POST", "/control/stop") => {
+                                if stops.fetch_add(1, Ordering::SeqCst) == 0 {
+                                    ("400 Bad Request", String::new())
+                                } else {
+                                    accepted.store(true, Ordering::SeqCst);
+                                    ("202 Accepted", String::new())
+                                }
+                            }
+                            _ => ("404 Not Found", String::new()),
+                        };
+                        let close =
+                            !keep_alive || matches!((method, path), ("POST", "/control/stop"));
+                        write!(
+                            stream,
+                            "HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: {}\r\n\r\n{body}",
+                            body.len(),
+                            if close { "close" } else { "keep-alive" }
+                        )
+                        .expect("response");
+                        if close {
+                            break;
                         }
                     }
-                    let head = String::from_utf8_lossy(&head).into_owned();
-                    let mut lines = head.split("\r\n");
-                    let mut request = lines.next().unwrap_or_default().split(' ');
-                    let (method, path) = (
-                        request.next().unwrap_or_default(),
-                        request.next().unwrap_or_default(),
-                    );
-                    let (status, body) = match (method, path) {
-                        ("GET", "/control/peer") => {
-                            let challenge = lines
-                                .find_map(|line| line.strip_prefix("x-flr-peer-challenge: "))
-                                .expect("challenge header")
-                                .to_owned();
-                            ("200 OK", transport::peer_proof(&peer_key, &challenge))
-                        }
-                        ("POST", "/control/stop") => {
-                            if stops.fetch_add(1, Ordering::SeqCst) == 0 {
-                                ("400 Bad Request", String::new())
-                            } else {
-                                accepted.store(true, Ordering::SeqCst);
-                                ("202 Accepted", String::new())
-                            }
-                        }
-                        _ => ("404 Not Found", String::new()),
-                    };
-                    write!(
-                        stream,
-                        "HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                        body.len()
-                    )
-                    .expect("response");
                     if accepted.load(Ordering::SeqCst) {
                         return;
                     }
@@ -621,13 +630,45 @@ mod tests {
         .expect("publish discovery");
     }
 
+    /// Read one request head off `stream`; `None` on close or error. The
+    /// fixture speaks one request per read — the bound client never
+    /// pipelines, so a complete head is a complete request.
+    fn read_request_head(stream: &mut std::net::TcpStream) -> Option<String> {
+        let mut head = Vec::new();
+        let mut buffer = [0u8; 4096];
+        while !head.windows(4).any(|window| window == b"\r\n\r\n") {
+            match stream.read(&mut buffer) {
+                Ok(0) | Err(_) => return None,
+                Ok(count) => head.extend_from_slice(&buffer[..count]),
+            }
+        }
+        Some(String::from_utf8_lossy(&head).into_owned())
+    }
+
     /// A minimal stand-in service: answers the peer challenge with the
     /// published key and replies to every `/control/stop` with
-    /// `stop_status`. `stops` counts the stop requests it saw; `halt`
-    /// releases the fixture once the test ends.
+    /// `stop_status`. A request asking keep-alive earns a follow-up read
+    /// on the same connection — the shape the bound exchange speaks.
+    /// `stops` counts the stop requests it saw; `halt` releases the
+    /// fixture once the test ends.
     fn proving_service(
         peer_key: &str,
         stop_status: &'static str,
+    ) -> (
+        u16,
+        Arc<AtomicUsize>,
+        Arc<AtomicBool>,
+        thread::JoinHandle<()>,
+    ) {
+        proving_service_with(peer_key, move |_| (stop_status.to_owned(), false))
+    }
+
+    /// `proving_service` with a per-request stop verdict: the answer
+    /// `close` flag decides whether the fixture holds the stop's socket
+    /// open instead of replying — a drain that never finishes.
+    fn proving_service_with(
+        peer_key: &str,
+        stop_verdict: impl Fn(usize) -> (String, bool) + Send + 'static,
     ) -> (
         u16,
         Arc<AtomicUsize>,
@@ -653,40 +694,58 @@ mod tests {
                         }
                         Err(_) => break,
                     };
-                    let mut head = Vec::new();
-                    let mut buffer = [0u8; 4096];
-                    while !head.windows(4).any(|window| window == b"\r\n\r\n") {
-                        match stream.read(&mut buffer) {
-                            Ok(0) | Err(_) => break,
-                            Ok(count) => head.extend_from_slice(&buffer[..count]),
+                    // The accepted socket inherits the listener's
+                    // nonblocking flag on macOS — a WouldBlock here would
+                    // read "closed" before the request bytes arrive.
+                    stream.set_nonblocking(false).expect("blocking stream");
+                    while let Some(head) = read_request_head(&mut stream) {
+                        let keep_alive = head
+                            .split("\r\n")
+                            .any(|line| line.eq_ignore_ascii_case("connection: keep-alive"));
+                        let mut lines = head.split("\r\n");
+                        let mut request = lines.next().unwrap_or_default().split(' ');
+                        let (method, path) = (
+                            request.next().unwrap_or_default(),
+                            request.next().unwrap_or_default(),
+                        );
+                        let (status, body, close) = match (method, path) {
+                            ("GET", "/control/peer") => {
+                                let challenge = lines
+                                    .find_map(|line| line.strip_prefix("x-flr-peer-challenge: "))
+                                    .unwrap_or_default()
+                                    .to_owned();
+                                (
+                                    "200 OK".to_owned(),
+                                    transport::peer_proof(&peer_key, &challenge),
+                                    !keep_alive,
+                                )
+                            }
+                            ("POST", "/control/stop") => {
+                                let seen = stops.fetch_add(1, Ordering::SeqCst);
+                                let (status, hold) = stop_verdict(seen);
+                                if hold {
+                                    // A drain that never finishes: keep
+                                    // the socket open and stay silent
+                                    // until the test releases the fixture.
+                                    while !halt.load(Ordering::SeqCst) {
+                                        thread::sleep(Duration::from_millis(5));
+                                    }
+                                    break;
+                                }
+                                (status, String::new(), true)
+                            }
+                            _ => ("404 Not Found".to_owned(), String::new(), true),
+                        };
+                        let _ = write!(
+                            stream,
+                            "HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: {}\r\n\r\n{body}",
+                            body.len(),
+                            if close { "close" } else { "keep-alive" }
+                        );
+                        if close {
+                            break;
                         }
                     }
-                    let head = String::from_utf8_lossy(&head).into_owned();
-                    let mut lines = head.split("\r\n");
-                    let mut request = lines.next().unwrap_or_default().split(' ');
-                    let (method, path) = (
-                        request.next().unwrap_or_default(),
-                        request.next().unwrap_or_default(),
-                    );
-                    let (status, body) = match (method, path) {
-                        ("GET", "/control/peer") => {
-                            let challenge = lines
-                                .find_map(|line| line.strip_prefix("x-flr-peer-challenge: "))
-                                .unwrap_or_default()
-                                .to_owned();
-                            ("200 OK", transport::peer_proof(&peer_key, &challenge))
-                        }
-                        ("POST", "/control/stop") => {
-                            stops.fetch_add(1, Ordering::SeqCst);
-                            (stop_status, String::new())
-                        }
-                        _ => ("404 Not Found", String::new()),
-                    };
-                    let _ = write!(
-                        stream,
-                        "HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                        body.len()
-                    );
                 }
             }
         });
@@ -952,6 +1011,149 @@ mod tests {
 
         halt.store(true, Ordering::SeqCst);
         server.join().expect("fixture server");
+        private_state::clear_state_root_override();
+        fs::remove_dir_all(&root).expect("cleanup");
+    }
+
+    /// A stop blocked on its bound connection still resolves the moment
+    /// the generation is definitively lost: the reply wait watches the
+    /// lease, so a peer holding the proven socket open forever cannot park
+    /// `stop` past the holder's exit — while a live draining generation
+    /// keeps its unbounded answer window.
+    #[test]
+    fn a_blocked_stop_unblocks_when_the_generation_is_lost() {
+        let _serial = private_state::STATE_ROOT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let root = state_root("stop-blocked");
+        let peer_key = "c".repeat(64);
+        // Proves on a kept-open connection, sees the stop request on that
+        // same socket, then holds it without answering — a drain that
+        // never finishes.
+        let (port, stops, halt, server) =
+            proving_service_with(&peer_key, |_| ("202 Accepted".to_owned(), true));
+        publish(&root, &fixture_document(port));
+        let lease = hold_lease(&root);
+
+        let outcome = thread::spawn(stop);
+        for _ in 0..400 {
+            if stops.load(Ordering::SeqCst) > 0 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert_eq!(
+            stops.load(Ordering::SeqCst),
+            1,
+            "the stop request reached the proven connection and is now blocked"
+        );
+        assert!(
+            !outcome.is_finished(),
+            "a live generation's silent drain must not be cut short"
+        );
+
+        // The generation is definitively lost: the lease release must end
+        // the blocked wait even though the peer keeps the socket open.
+        drop(lease);
+        for _ in 0..400 {
+            if outcome.is_finished() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            outcome.is_finished(),
+            "definitive generation loss must unblock the stop exchange"
+        );
+        let value = outcome
+            .join()
+            .expect("stop thread")
+            .expect("stop resolves once the generation is lost");
+        assert_eq!(value["state"], "stopped");
+
+        halt.store(true, Ordering::SeqCst);
+        server.join().expect("fixture server");
+        private_state::clear_state_root_override();
+        fs::remove_dir_all(&root).expect("cleanup");
+    }
+
+    /// A stale document under a live lease is never pinned: a crashed
+    /// generation's discovery can outlive it while its successor is still
+    /// starting, and pinning the stale document would complete the stop
+    /// the moment the successor publishes — leaving the live service
+    /// running. Stop waits for the document the holder proves, then stops
+    /// that generation.
+    #[test]
+    fn a_stale_document_is_never_pinned_to_a_starting_holder() {
+        let _serial = private_state::STATE_ROOT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let root = state_root("stop-stale-pin");
+        // A crashed generation's document: its endpoint answers nothing —
+        // the listener died with the process.
+        let dead_port = {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+            let port = listener.local_addr().expect("address").port();
+            drop(listener);
+            port
+        };
+        publish(&root, &fixture_document(dead_port));
+        // The successor already holds the state-root lease but has not
+        // published yet — the startup window the stale document survives.
+        let lease = hold_lease(&root);
+
+        let outcome = thread::spawn(stop);
+        thread::sleep(Duration::from_millis(300));
+        assert!(
+            !outcome.is_finished(),
+            "the stale document must never pin the stop"
+        );
+
+        // The holder publishes its own generation; stop must pin and stop
+        // it — not complete on the generation change alone.
+        let peer_key = "c".repeat(64);
+        let (port_b, stops_b, halt_b, server_b) = proving_service(&peer_key, "202 Accepted");
+        let mut live = fixture_document(port_b);
+        live.generation = "b".repeat(32);
+        publish(&root, &live);
+
+        // The holder answers its own stop, then exits like a real service:
+        // the lease release is what lets the drain wait finish.
+        for _ in 0..400 {
+            if stops_b.load(Ordering::SeqCst) > 0 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert_eq!(
+            stops_b.load(Ordering::SeqCst),
+            1,
+            "stop pins the generation the live holder proves"
+        );
+        drop(lease);
+        for _ in 0..400 {
+            if outcome.is_finished() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            outcome.is_finished(),
+            "stop completes once the proven holder exits"
+        );
+        let value = outcome
+            .join()
+            .expect("stop thread")
+            .expect("stop resolves on the live generation");
+        assert_eq!(value["state"], "stopped");
+        assert_eq!(
+            stops_b.load(Ordering::SeqCst),
+            1,
+            "the live holder was stopped, not skipped by the stale document"
+        );
+
+        halt_b.store(true, Ordering::SeqCst);
+        server_b.join().expect("fixture server");
         private_state::clear_state_root_override();
         fs::remove_dir_all(&root).expect("cleanup");
     }

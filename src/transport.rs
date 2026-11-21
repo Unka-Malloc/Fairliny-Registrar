@@ -691,52 +691,90 @@ fn handle_connection(
     // The served definition is the single frame-bound source: what the
     // transport admits is exactly what the engine negotiated to serve.
     let max_frame_bytes = service.engine.definition().max_message_bytes;
-    let request = match read_http_request(&mut stream, max_frame_bytes) {
-        Ok(request) => request,
-        Err(_) => return write_http(&mut stream, 400, &[], b""),
-    };
-    // Admission happens before any effect: exact numeric loopback Host, no
-    // browser Origin, then the bearer client identity. A browser-origin or
-    // misdirected request never reaches token comparison or session state.
-    let expected_host = service.address.to_string();
-    if request.headers.get("host").map(String::as_str) != Some(expected_host.as_str()) {
-        return write_http(&mut stream, 400, &[], b"");
-    }
-    if request.headers.contains_key("origin") {
-        return write_http(&mut stream, 400, &[], b"");
-    }
-    // The unauthenticated pre-flight a client runs before trusting the
-    // endpoint: only the genuine generation can answer a fresh challenge
-    // with the owner-only peer key. The proof itself reveals nothing — a
-    // challenge/HMAC pair is a random oracle against a 256-bit key.
-    if request.method == "GET" && request.path == "/control/peer" {
-        let Some(challenge) = request.headers.get("x-flr-peer-challenge") else {
-            return write_http(&mut stream, 400, &[], b"");
+    // The peer proof is the only request that may hold its connection for
+    // exactly one follow-up: a bound exchange sends its credential over
+    // the same socket the proof pinned, so no unproven window sits
+    // between proof and payload. Every other request is answered and the
+    // socket closes.
+    let mut keep_alive_open = true;
+    loop {
+        let request = match read_http_request(&mut stream, max_frame_bytes) {
+            Ok(request) => request,
+            Err(_) => return write_http(&mut stream, 400, &[], b""),
         };
-        if !lowercase_hex(challenge, 32) {
+        // Admission happens before any effect: exact numeric loopback Host,
+        // no browser Origin. A browser-origin or misdirected request never
+        // reaches token comparison or session state.
+        let expected_host = service.address.to_string();
+        if request.headers.get("host").map(String::as_str) != Some(expected_host.as_str()) {
             return write_http(&mut stream, 400, &[], b"");
         }
-        let proof = peer_proof(&service.peer_key, challenge);
-        return write_http(
-            &mut stream,
-            200,
-            &[("content-type", "text/plain")],
-            proof.as_bytes(),
-        );
+        if request.headers.contains_key("origin") {
+            return write_http(&mut stream, 400, &[], b"");
+        }
+        // The unauthenticated pre-flight a client runs before trusting the
+        // endpoint: only the genuine generation can answer a fresh challenge
+        // with the owner-only peer key. The proof itself reveals nothing — a
+        // challenge/HMAC pair is a random oracle against a 256-bit key.
+        if request.method == "GET" && request.path == "/control/peer" {
+            let Some(challenge) = request.headers.get("x-flr-peer-challenge") else {
+                return write_http(&mut stream, 400, &[], b"");
+            };
+            if !lowercase_hex(challenge, 32) {
+                return write_http(&mut stream, 400, &[], b"");
+            }
+            let proof = peer_proof(&service.peer_key, challenge);
+            let hold = keep_alive_open
+                && request
+                    .headers
+                    .get("connection")
+                    .is_some_and(|value| value.trim().eq_ignore_ascii_case("keep-alive"));
+            if hold {
+                keep_alive_open = false;
+                write_http_keep_alive(
+                    &mut stream,
+                    200,
+                    &[("content-type", "text/plain")],
+                    proof.as_bytes(),
+                )?;
+                continue;
+            }
+            return write_http(
+                &mut stream,
+                200,
+                &[("content-type", "text/plain")],
+                proof.as_bytes(),
+            );
+        }
+        return dispatch_authenticated(&mut stream, request, service, permit, max_frame_bytes);
     }
+}
+
+/// Dispatch a fully admitted request past the unauthenticated control
+/// path: the bearer client identity, the control stop, session close and
+/// the MCP exchange itself. The connection always closes after this one
+/// answer — the only request that may hold its socket is the peer proof
+/// the caller handles.
+fn dispatch_authenticated(
+    stream: &mut TcpStream,
+    request: HttpRequest,
+    service: &ServiceState,
+    permit: ConnectionPermit<'_>,
+    max_frame_bytes: usize,
+) -> Result<()> {
     let Some(token) = request
         .headers
         .get("authorization")
         .and_then(|value| value.strip_prefix("Bearer "))
     else {
-        return write_http(&mut stream, 401, &[], b"");
+        return write_http(stream, 401, &[], b"");
     };
     if request.path == "/control/stop" {
         if request.method != "POST" || !request.body.is_empty() {
-            return write_http(&mut stream, 400, &[], b"");
+            return write_http(stream, 400, &[], b"");
         }
         if !constant_time_eq(token, &service.control_token) {
-            return write_http(&mut stream, 401, &[], b"");
+            return write_http(stream, 401, &[], b"");
         }
         service.signals.request_stop();
         wake_listener(service.address);
@@ -745,7 +783,7 @@ fn handle_connection(
         // finished draining — the 202 is the caller's completion signal.
         permit.release();
         service.signals.wait_listener_done();
-        return write_http(&mut stream, 202, &[], b"");
+        return write_http(stream, 202, &[], b"");
     }
     if service.context_fields.iter().any(|field| {
         request
@@ -753,21 +791,21 @@ fn handle_connection(
             .get(field.header.as_str())
             .is_some_and(|value| !valid_context_header(value))
     }) {
-        return write_http(&mut stream, 400, &[], b"");
+        return write_http(stream, 400, &[], b"");
     }
     let Some(provider) = service
         .tokens
         .iter()
         .find_map(|(provider, expected)| (constant_time_eq(token, expected)).then_some(provider))
     else {
-        return write_http(&mut stream, 401, &[], b"");
+        return write_http(stream, 401, &[], b"");
     };
     if request.method == "GET" && request.path == "/health" {
-        return write_http(&mut stream, 204, &[], b"");
+        return write_http(stream, 204, &[], b"");
     }
     if request.method == "DELETE" && request.path == "/mcp" {
         let Some(session_id) = request.headers.get("mcp-session-id") else {
-            return write_http(&mut stream, 400, &[], b"");
+            return write_http(stream, 400, &[], b"");
         };
         let mut sessions = service
             .sessions
@@ -778,17 +816,17 @@ fn handle_connection(
             .get(session_id)
             .is_some_and(|session| session.provider == *provider)
             && sessions.remove(session_id).is_some();
-        return write_http(&mut stream, if removed { 204 } else { 404 }, &[], b"");
+        return write_http(stream, if removed { 204 } else { 404 }, &[], b"");
     }
     if request.method != "POST" || request.path != "/mcp" {
-        return write_http(&mut stream, 404, &[], b"");
+        return write_http(stream, 404, &[], b"");
     }
     if request.headers.get("content-type").map(String::as_str) != Some("application/json") {
-        return write_http(&mut stream, 415, &[], b"");
+        return write_http(stream, 415, &[], b"");
     }
     let message = match decode_http_body(&request.body, max_frame_bytes) {
         Ok(message) => message,
-        Err(_) => return write_http(&mut stream, 400, &[], b""),
+        Err(_) => return write_http(stream, 400, &[], b""),
     };
     let initialize =
         matches!(&message, McpMessage::Request { method, .. } if method == "initialize");
@@ -805,9 +843,9 @@ fn handle_connection(
                 .engine
                 .definition()
                 .supports_protocol_revision(revision) => {}
-        Some(_) => return write_http(&mut stream, 400, &[], b""),
+        Some(_) => return write_http(stream, 400, &[], b""),
         None if initialize => {}
-        None => return write_http(&mut stream, 400, &[], b""),
+        None => return write_http(stream, 400, &[], b""),
     }
     let requested_session = request.headers.get("mcp-session-id").cloned();
     let fresh_session = initialize && requested_session.is_none();
@@ -818,7 +856,7 @@ fn handle_connection(
             .unwrap_or_else(|poison| poison.into_inner());
         reap_idle_sessions(&mut sessions, Instant::now(), service.session_idle_ttl());
         if sessions.len() >= MAX_SESSIONS {
-            return write_http(&mut stream, 503, &[], b"");
+            return write_http(stream, 503, &[], b"");
         }
         let id = uuid::Uuid::new_v4().simple().to_string();
         let session = Arc::new(McpSessionState::default());
@@ -840,7 +878,7 @@ fn handle_connection(
         (id, session, binding)
     } else {
         let Some(id) = requested_session else {
-            return write_http(&mut stream, 400, &[], b"");
+            return write_http(stream, 400, &[], b"");
         };
         let mut sessions = service
             .sessions
@@ -851,7 +889,7 @@ fn handle_connection(
             .get_mut(&id)
             .filter(|session| session.provider == *provider)
         else {
-            return write_http(&mut stream, 404, &[], b"");
+            return write_http(stream, 404, &[], b"");
         };
         stored.last_seen = Instant::now();
         stored.in_flight += 1;
@@ -874,7 +912,7 @@ fn handle_connection(
         id: session_id.clone(),
     };
     if !initialize && session.protocol_revision() != request_protocol_revision {
-        return write_http(&mut stream, 400, &[], b"");
+        return write_http(stream, 400, &[], b"");
     }
     // The bounded tool-effect permit is claimed only after the request has
     // proven its identity, revision, and session, so invalid calls can never
@@ -896,7 +934,7 @@ fn handle_connection(
         };
         match ToolPermit::acquire(counter, limit) {
             Some(permit) => Some(permit),
-            None => return write_http(&mut stream, 503, &[], b""),
+            None => return write_http(stream, 503, &[], b""),
         }
     } else {
         None
@@ -927,7 +965,7 @@ fn handle_connection(
                 .unwrap_or(service.engine.definition().protocol_revision);
             if session_live {
                 write_http(
-                    &mut stream,
+                    stream,
                     200,
                     &[
                         ("content-type", "application/json"),
@@ -937,20 +975,10 @@ fn handle_connection(
                     &body,
                 )
             } else {
-                write_http(
-                    &mut stream,
-                    200,
-                    &[("content-type", "application/json")],
-                    &body,
-                )
+                write_http(stream, 200, &[("content-type", "application/json")], &body)
             }
         }
-        None => write_http(
-            &mut stream,
-            202,
-            &[("mcp-session-id", session_id.as_str())],
-            b"",
-        ),
+        None => write_http(stream, 202, &[("mcp-session-id", session_id.as_str())], b""),
     }
 }
 
@@ -1054,6 +1082,27 @@ fn write_http(
     headers: &[(&str, &str)],
     body: &[u8],
 ) -> Result<()> {
+    write_http_connection(stream, status, headers, body, "close")
+}
+
+/// The peer-proof answer that holds its socket: a bound exchange sends
+/// exactly one follow-up request over the connection the proof pinned.
+fn write_http_keep_alive(
+    stream: &mut TcpStream,
+    status: u16,
+    headers: &[(&str, &str)],
+    body: &[u8],
+) -> Result<()> {
+    write_http_connection(stream, status, headers, body, "keep-alive")
+}
+
+fn write_http_connection(
+    stream: &mut TcpStream,
+    status: u16,
+    headers: &[(&str, &str)],
+    body: &[u8],
+    connection: &str,
+) -> Result<()> {
     let reason = match status {
         200 => "OK",
         202 => "Accepted",
@@ -1071,7 +1120,7 @@ fn write_http(
     }
     write!(
         stream,
-        "content-length: {}\r\nconnection: close\r\n\r\n",
+        "content-length: {}\r\nconnection: {connection}\r\n\r\n",
         body.len()
     )?;
     stream.write_all(body)?;
@@ -1136,57 +1185,225 @@ pub(crate) fn control_port(endpoint: &str) -> Option<u16> {
         .ok()
 }
 
+/// The cadence a cancel watch wakes a reply wait to re-check its
+/// predicate — a wake interval, never a deadline on the exchange itself:
+/// a peer entitled to a long answer keeps every woken wait it still owns.
+const CANCEL_WATCH_POLL: Duration = Duration::from_millis(50);
+
+/// One bare-socket connection plus the bytes already read past the last
+/// parsed reply — kept across replies so a proven connection can carry
+/// the request it was proven for. Exchanges never pool connections: a
+/// one-shot call carries no idle-connection bookkeeping between the
+/// peer's answer and the code waiting on it, and a bare socket is direct
+/// by construction so no environment proxy can ever interpose on a
+/// credential crossing it.
+struct BareConnection {
+    stream: TcpStream,
+    received: Vec<u8>,
+}
+
+/// A fully parsed reply: status, lowercased-name headers and exactly the
+/// declared body. The socket is never waited on past a complete reply.
+struct BareReply {
+    status: u16,
+    headers: ReplyHeaders,
+    body: Vec<u8>,
+}
+
+impl BareReply {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.as_str())
+    }
+}
+
+/// The result of reading one reply off a bare connection. `Cancelled`
+/// means the caller's own watch ended the wait — a dead transport, an
+/// unreadable answer and an expired bound are all `Failed`.
+enum ReplyRead {
+    Reply(BareReply),
+    /// The declared body exceeded the admitted bound — reported apart so
+    /// the connector can name it instead of a transport fault.
+    TooLarge,
+    Failed,
+    Cancelled,
+}
+
+/// One fill step's outcome: `Retry` covers fresh data and a timed wake —
+/// the caller re-evaluates completeness, the deadline and the watch on
+/// every pass.
+enum Fill {
+    Retry,
+    Failed,
+    Cancelled,
+}
+
+impl BareConnection {
+    fn connect(port: u16, timeout: Duration) -> Option<Self> {
+        let stream =
+            TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], port)), timeout).ok()?;
+        Some(Self {
+            stream,
+            received: Vec::new(),
+        })
+    }
+
+    fn send(&mut self, bytes: &[u8], timeout: Option<Duration>) -> Result<(), ()> {
+        self.stream.set_write_timeout(timeout).map_err(|_| ())?;
+        self.stream.write_all(bytes).map_err(|_| ())
+    }
+
+    /// Read one complete reply: the head is parsed as it arrives, then
+    /// exactly the declared body — the exchange finishes when the reply
+    /// does, never on the peer's close, so a complete answer over a held
+    /// socket cannot stall the wait. `deadline` bounds the whole reply
+    /// when present; `cancel` is a caller watch re-checked at every read
+    /// wake so a definitive loss can end a wait the peer itself is still
+    /// entitled to keep open.
+    fn reply(
+        &mut self,
+        deadline: Option<Instant>,
+        cancel: Option<&dyn Fn() -> bool>,
+        max_body_bytes: usize,
+    ) -> ReplyRead {
+        let head_end = loop {
+            if let Some(index) = self
+                .received
+                .windows(4)
+                .position(|window| window == b"\r\n\r\n")
+            {
+                let head_end = index + 4;
+                if head_end > MAX_HTTP_HEADER_BYTES {
+                    return ReplyRead::Failed;
+                }
+                break head_end;
+            }
+            if self.received.len() > MAX_HTTP_HEADER_BYTES {
+                return ReplyRead::Failed;
+            }
+            match self.fill(deadline, cancel) {
+                Fill::Retry => {}
+                Fill::Cancelled => return ReplyRead::Cancelled,
+                Fill::Failed => return ReplyRead::Failed,
+            }
+        };
+        let Some((status, headers, content_length)) = parse_reply_head(&self.received[..head_end])
+        else {
+            return ReplyRead::Failed;
+        };
+        if content_length > max_body_bytes {
+            return ReplyRead::TooLarge;
+        }
+        let reply_end = head_end + content_length;
+        while self.received.len() < reply_end {
+            match self.fill(deadline, cancel) {
+                Fill::Retry => {}
+                Fill::Cancelled => return ReplyRead::Cancelled,
+                Fill::Failed => return ReplyRead::Failed,
+            }
+        }
+        let body = self.received[head_end..reply_end].to_vec();
+        self.received.drain(..reply_end);
+        ReplyRead::Reply(BareReply {
+            status,
+            headers,
+            body,
+        })
+    }
+
+    /// Pull more bytes into `received`. Each read's own bound is the
+    /// tighter of the remaining exchange deadline and the cancel-watch
+    /// poll — a woken wait re-checks its predicates rather than expiring.
+    fn fill(&mut self, deadline: Option<Instant>, cancel: Option<&dyn Fn() -> bool>) -> Fill {
+        let mut step = cancel.map(|_| CANCEL_WATCH_POLL);
+        if let Some(deadline) = deadline {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return Fill::Failed;
+            };
+            step = Some(step.map_or(remaining, |step| step.min(remaining)));
+        }
+        if step.is_some_and(|step| step.is_zero()) || self.stream.set_read_timeout(step).is_err() {
+            return Fill::Failed;
+        }
+        let mut buffer = [0_u8; 8192];
+        match self.stream.read(&mut buffer) {
+            Ok(0) => Fill::Failed,
+            Ok(count) => {
+                self.received.extend_from_slice(&buffer[..count]);
+                Fill::Retry
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                if cancel.is_some_and(|cancel| cancel()) {
+                    return Fill::Cancelled;
+                }
+                if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                    return Fill::Failed;
+                }
+                Fill::Retry
+            }
+            Err(_) => Fill::Failed,
+        }
+    }
+}
+
+/// A reply's header fields as (lowercased name, trimmed value) pairs.
+type ReplyHeaders = Vec<(String, String)>;
+
+/// Parse a complete reply head: status code, lowercased-name header
+/// fields and the declared body length. A reply without a usable
+/// `content-length` — or any `transfer-encoding` — is malformed for this
+/// transport: the peers it speaks always declare their length, so
+/// anything else is not one of them.
+fn parse_reply_head(head: &[u8]) -> Option<(u16, ReplyHeaders, usize)> {
+    let head = std::str::from_utf8(head).ok()?;
+    let mut lines = head.split("\r\n");
+    let status = lines.next()?.split_whitespace().nth(1)?.parse().ok()?;
+    let mut headers = Vec::new();
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        let (name, value) = line.split_once(':')?;
+        headers.push((name.trim().to_ascii_lowercase(), value.trim().to_owned()));
+    }
+    if headers.iter().any(|(name, _)| name == "transfer-encoding") {
+        return None;
+    }
+    let content_length = headers
+        .iter()
+        .find(|(name, _)| name == "content-length")
+        .and_then(|(_, value)| value.parse().ok())?;
+    Some((status, headers, content_length))
+}
+
 /// One control-plane exchange on a bare socket: a fixed request and a
-/// reply whose head and body stay small enough to buffer whole. Control
-/// exchanges never pool connections — a one-shot call carries no
-/// idle-connection bookkeeping between the peer's answer and the code
-/// waiting on it, and a bare socket is direct by construction so no
-/// environment proxy can ever interpose on a credential crossing it.
-/// `read_bound` is a total bound across the whole response, refreshed
-/// before each read so a trickling peer still expires on the same
-/// deadline; `None` leaves the wait to the caller's own semantics.
+/// reply parsed as it arrives, finished the moment the declared body is
+/// complete. `read_bound` is a total bound across the whole response,
+/// refreshed before each read so a trickling peer still expires on the
+/// same deadline; `None` leaves the wait to the caller's own semantics.
 /// `None` out is a dead transport or an unreadable answer.
 pub(crate) fn control_exchange(
     port: u16,
     request: &str,
     read_bound: Option<Duration>,
 ) -> Option<(u16, Vec<u8>)> {
-    let mut stream = TcpStream::connect_timeout(
-        &SocketAddr::from(([127, 0, 0, 1], port)),
-        Duration::from_secs(2),
-    )
-    .ok()?;
-    let deadline = read_bound.map(|bound| Instant::now() + bound);
-    stream.write_all(request.as_bytes()).ok()?;
-    let mut received = Vec::with_capacity(512);
-    let mut buffer = [0_u8; 2048];
-    loop {
-        if let Some(deadline) = deadline {
-            let remaining = deadline
-                .checked_duration_since(Instant::now())
-                .filter(|remaining| !remaining.is_zero())?;
-            stream.set_read_timeout(Some(remaining)).ok()?;
-        }
-        let count = match stream.read(&mut buffer) {
-            Ok(0) => break,
-            Ok(count) => count,
-            Err(_) => return None,
-        };
-        received.extend_from_slice(&buffer[..count]);
-        if received.len() > MAX_HTTP_HEADER_BYTES {
-            return None;
-        }
+    let mut connection = BareConnection::connect(port, Duration::from_secs(2))?;
+    connection.send(request.as_bytes(), None).ok()?;
+    match connection.reply(
+        read_bound.map(|bound| Instant::now() + bound),
+        None,
+        MAX_HTTP_HEADER_BYTES,
+    ) {
+        ReplyRead::Reply(reply) => Some((reply.status, reply.body)),
+        _ => None,
     }
-    let head_end = received
-        .windows(4)
-        .position(|window| window == b"\r\n\r\n")
-        .map(|position| position + 4)?;
-    let status = String::from_utf8_lossy(&received[..head_end])
-        .split_whitespace()
-        .nth(1)
-        .and_then(|code| code.parse().ok())?;
-    received.drain(..head_end);
-    Some((status, received))
 }
 
 /// Prove the endpoint still belongs to the generation this discovery names,
@@ -1220,6 +1437,121 @@ fn constant_time_eq(left: &str, right: &str) -> bool {
             difference | (left ^ right)
         })
         == 0
+}
+
+/// A value interpolated into a request header line: non-empty ASCII
+/// graphic characters only — whitespace or control bytes could split or
+/// smuggle the header a bare request writes verbatim, which the HTTP
+/// client this transport replaced refused before sending.
+fn valid_header_value(value: &str) -> bool {
+    !value.is_empty() && value.len() <= 256 && value.bytes().all(|byte| byte.is_ascii_graphic())
+}
+
+/// The generation proof's channel after the exchange: whether the peer
+/// holds its proven connection open for exactly one follow-up request.
+enum ProvenChannel {
+    /// The proven connection stays open — the authenticated request it
+    /// was proven for rides this same socket, so the credential never
+    /// crosses a connection the proof did not pin.
+    Bound(BareConnection),
+    /// The peer proved the generation but closed its connection — a peer
+    /// without keep-alive still gets the follow-up on a fresh socket,
+    /// the exchange it has always spoken.
+    Closed,
+    /// No proof: a stale peer or a dead transport. Nothing may be sent.
+    Unproven,
+}
+
+/// Prove the generation on one connection asked to stay open: a fresh
+/// challenge the peer must answer as this generation before anything
+/// else crosses. The connection itself is the binding — a socket that
+/// proved its peer and stayed open carries the credential it was proven
+/// for, so no unproven window sits between proof and payload.
+fn prove_channel(port: u16, peer_key: &str, connect_timeout: Duration) -> ProvenChannel {
+    let Some(mut connection) = BareConnection::connect(port, connect_timeout) else {
+        return ProvenChannel::Unproven;
+    };
+    let challenge = uuid::Uuid::new_v4().simple().to_string();
+    let request = format!(
+        "GET /control/peer HTTP/1.1\r\nhost: 127.0.0.1:{port}\r\nx-flr-peer-challenge: {challenge}\r\nconnection: keep-alive\r\n\r\n"
+    );
+    if connection
+        .send(request.as_bytes(), Some(PEER_PROOF_TIMEOUT))
+        .is_err()
+    {
+        return ProvenChannel::Unproven;
+    }
+    match connection.reply(
+        Some(Instant::now() + PEER_PROOF_TIMEOUT),
+        None,
+        MAX_HTTP_HEADER_BYTES,
+    ) {
+        ReplyRead::Reply(reply)
+            if reply.status == 200
+                && reply.body.trim_ascii() == peer_proof(peer_key, &challenge).as_bytes() =>
+        {
+            if reply
+                .header("connection")
+                .is_some_and(|value| value.trim().eq_ignore_ascii_case("keep-alive"))
+            {
+                ProvenChannel::Bound(connection)
+            } else {
+                ProvenChannel::Closed
+            }
+        }
+        _ => ProvenChannel::Unproven,
+    }
+}
+
+/// The result of a bound control stop: the stop request rode the
+/// connection the generation proved itself on, so any status that came
+/// back is that generation's own answer.
+pub(crate) enum BoundControl {
+    /// The proven generation answered; the status is its verdict.
+    Answered(u16),
+    /// No verdict worth trusting — an unproven peer, a dead transport or
+    /// an unreadable answer; the caller resolves it through the same
+    /// lease/stale rules as any transient refusal.
+    Failed,
+    /// The generation was definitively lost while its answer was still
+    /// pending — the watch ended a wait the peer was entitled to keep.
+    Lost,
+}
+
+/// The lifecycle's bound stop: prove the generation, then send the
+/// control token over the same connection — the credential crosses only
+/// a socket the proof pinned, and a dead generation closes or cancels
+/// the wait by itself. The peer may drain before answering, so the reply
+/// wait carries no deadline of its own; `lost` wakes it the moment the
+/// generation is definitively gone while a draining generation answers
+/// whenever it finishes.
+pub(crate) fn bound_control_stop(
+    document: &DiscoveryDocument,
+    lost: &dyn Fn() -> bool,
+) -> BoundControl {
+    let Some(port) = control_port(&document.endpoint) else {
+        return BoundControl::Failed;
+    };
+    let mut connection = match prove_channel(port, &document.peer_key, Duration::from_secs(2)) {
+        ProvenChannel::Bound(connection) => connection,
+        ProvenChannel::Closed => match BareConnection::connect(port, Duration::from_secs(2)) {
+            Some(connection) => connection,
+            None => return BoundControl::Failed,
+        },
+        ProvenChannel::Unproven => return BoundControl::Failed,
+    };
+    let request = format!(
+        "POST /control/stop HTTP/1.1\r\nhost: 127.0.0.1:{port}\r\nauthorization: Bearer {}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+        document.control_token
+    );
+    if connection.send(request.as_bytes(), None).is_err() {
+        return BoundControl::Failed;
+    }
+    match connection.reply(None, Some(lost), MAX_HTTP_HEADER_BYTES) {
+        ReplyRead::Reply(reply) => BoundControl::Answered(reply.status),
+        ReplyRead::Cancelled => BoundControl::Lost,
+        _ => BoundControl::Failed,
+    }
 }
 
 /// Owner path for publishing discovery. Constructing it creates and hardens
@@ -1426,32 +1758,36 @@ fn exchange(
     deadline: ExchangeDeadline,
     forward_context: bool,
 ) -> Result<(u16, Option<String>, Vec<u8>), ExchangeFailure> {
-    let mut builder = ureq::AgentBuilder::new()
-        .redirects(0)
-        // Never an environment proxy: an authenticated exchange to a
-        // loopback peer must connect directly, or the proxy sees the
-        // Bearer and the payload.
-        .try_proxy_from_env(false)
-        .timeout_connect(deadline.connect);
-    if let Some(read) = deadline.read {
-        builder = builder.timeout_read(read);
+    let Some(port) = control_port(&discovery.endpoint) else {
+        return Err(ExchangeFailure::Transport);
+    };
+    // Every interpolated value is checked before the request is written:
+    // a bare socket sends exactly what it is given, so a value that could
+    // split or smuggle a header line is refused here the way the HTTP
+    // client this transport replaced refused it.
+    if !valid_header_value(protocol_revision)
+        || session_id.is_some_and(|id| !valid_header_value(id))
+    {
+        return Err(ExchangeFailure::Transport);
     }
-    if let Some(write) = deadline.write {
-        builder = builder.timeout_write(write);
-    }
-    let agent = builder.build();
-    if !prove_service_generation(&discovery.endpoint, &discovery.peer_key) {
-        return Err(ExchangeFailure::StalePeer);
-    }
-    let mut request = agent
-        .post(&discovery.endpoint)
-        .set(
-            "authorization",
-            &format!("Bearer {}", discovery.bearer_token),
-        )
-        .set("content-type", "application/json")
-        .set("accept", "application/json")
-        .set("mcp-protocol-version", protocol_revision);
+    // Prove the generation on the very connection the request then rides:
+    // the bearer and payload cross only a socket this proof pinned. A
+    // peer that proved but closed — an older generation without
+    // keep-alive — still gets the request on a fresh socket, the exchange
+    // it has always spoken.
+    let mut connection = match prove_channel(port, &discovery.peer_key, deadline.connect) {
+        ProvenChannel::Bound(connection) => connection,
+        ProvenChannel::Closed => match BareConnection::connect(port, deadline.connect) {
+            Some(connection) => connection,
+            None => return Err(ExchangeFailure::Transport),
+        },
+        ProvenChannel::Unproven => return Err(ExchangeFailure::StalePeer),
+    };
+    let mut request = format!(
+        "POST /mcp HTTP/1.1\r\nhost: 127.0.0.1:{port}\r\nauthorization: Bearer {}\r\ncontent-type: application/json\r\naccept: application/json\r\nmcp-protocol-version: {protocol_revision}\r\n",
+        discovery.bearer_token
+    )
+    .into_bytes();
     // Forward each declared context field whose environment variable is set:
     // the mapping arrives inside the published discovery document, so the
     // connector never carries its own copy.
@@ -1460,30 +1796,37 @@ fn exchange(
             if let Ok(value) = std::env::var(&field.env)
                 && valid_context_header(&value)
             {
-                request = request.set(&field.header, &value);
+                request.extend_from_slice(format!("{}: {value}\r\n", field.header).as_bytes());
             }
         }
     }
     if let Some(session_id) = session_id {
-        request = request.set("mcp-session-id", session_id);
+        request.extend_from_slice(format!("mcp-session-id: {session_id}\r\n").as_bytes());
     }
-    let response = match request.send_bytes(body) {
-        Ok(response) => response,
-        Err(ureq::Error::Status(_, response)) => response,
-        Err(_) => return Err(ExchangeFailure::Transport),
-    };
-    let status = response.status();
-    let session = response.header("mcp-session-id").map(str::to_owned);
-    let mut body = Vec::new();
-    response
-        .into_reader()
-        .take((definition.max_message_bytes + 1) as u64)
-        .read_to_end(&mut body)
-        .map_err(|_| ExchangeFailure::Transport)?;
-    if body.len() > definition.max_message_bytes {
-        return Err(ExchangeFailure::ResponseTooLarge);
+    request.extend_from_slice(
+        format!(
+            "content-length: {}\r\nconnection: close\r\n\r\n",
+            body.len()
+        )
+        .as_bytes(),
+    );
+    request.extend_from_slice(body);
+    if connection.send(&request, deadline.write).is_err() {
+        return Err(ExchangeFailure::Transport);
     }
-    Ok((status, session, body))
+    match connection.reply(
+        deadline.read.map(|bound| Instant::now() + bound),
+        None,
+        definition.max_message_bytes,
+    ) {
+        ReplyRead::Reply(reply) => Ok((
+            reply.status,
+            reply.header("mcp-session-id").map(str::to_owned),
+            reply.body,
+        )),
+        ReplyRead::TooLarge => Err(ExchangeFailure::ResponseTooLarge),
+        _ => Err(ExchangeFailure::Transport),
+    }
 }
 
 /// Why the connector's exchange failed before a status line — each cause
@@ -1557,6 +1900,12 @@ pub fn connector_close_session(discovery: &ConnectorDiscovery, session_id: &str)
     let Some(port) = control_port(&discovery.endpoint) else {
         return Err(anyhow!("flr_connector_close_failed"));
     };
+    // The session id is interpolated into a request header verbatim, so
+    // admit only a value that can legally ride one — the check the HTTP
+    // client this transport replaced enforced on its own.
+    if !valid_header_value(session_id) {
+        return Err(anyhow!("flr_connector_close_failed"));
+    }
     if !prove_service_generation(&discovery.endpoint, &discovery.peer_key) {
         return Err(anyhow!("flr_connector_close_failed"));
     }
@@ -2082,5 +2431,151 @@ mod tests {
 
         crate::private_state::clear_state_root_override();
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A proof that asks keeps its socket for exactly one follow-up: the
+    /// bound exchange authenticates over the connection the proof pinned,
+    /// and the follow-up's answer still closes it.
+    #[test]
+    fn a_proven_connection_carries_one_follow_up() {
+        let _serial = crate::private_state::STATE_ROOT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let root = fixture_root("keep-alive");
+        let (service, _definition) =
+            fixture_service(InProcessBackend::new(|_| Ok(serde_json::json!({}))));
+        let discovery = load_connector_discovery("fixture").unwrap();
+        let port = control_port(&discovery.endpoint).unwrap();
+
+        let challenge = uuid::Uuid::new_v4().simple().to_string();
+        let mut connection = BareConnection::connect(port, Duration::from_secs(2)).unwrap();
+        connection
+            .send(
+                format!(
+                    "GET /control/peer HTTP/1.1\r\nhost: 127.0.0.1:{port}\r\nx-flr-peer-challenge: {challenge}\r\nconnection: keep-alive\r\n\r\n"
+                )
+                .as_bytes(),
+                None,
+            )
+            .unwrap();
+        let deadline = Some(Instant::now() + Duration::from_secs(3));
+        let ReplyRead::Reply(proof) = connection.reply(deadline, None, MAX_HTTP_HEADER_BYTES)
+        else {
+            panic!("the proof must answer on its own connection");
+        };
+        assert_eq!(proof.status, 200);
+        assert_eq!(
+            proof.body,
+            peer_proof(&discovery.peer_key, &challenge).into_bytes()
+        );
+        assert_eq!(
+            proof.header("connection"),
+            Some("keep-alive"),
+            "a proof that asks holds its socket for the follow-up"
+        );
+
+        // The authenticated follow-up rides the same socket.
+        connection
+            .send(
+                format!(
+                    "GET /health HTTP/1.1\r\nhost: 127.0.0.1:{port}\r\nauthorization: Bearer {}\r\nconnection: close\r\n\r\n",
+                    discovery.bearer_token
+                )
+                .as_bytes(),
+                None,
+            )
+            .unwrap();
+        let ReplyRead::Reply(health) = connection.reply(deadline, None, MAX_HTTP_HEADER_BYTES)
+        else {
+            panic!("the follow-up must be answered on the proven connection");
+        };
+        assert_eq!(health.status, 204);
+        assert_eq!(health.header("connection"), Some("close"));
+
+        drop(service);
+        crate::private_state::clear_state_root_override();
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The reply reader finishes when the declared body does — a complete
+    /// answer over a socket the peer holds open must never stall the
+    /// exchange waiting on a close.
+    #[test]
+    fn a_complete_reply_needs_no_eof() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("address").port();
+        let (release, hold) = std::sync::mpsc::channel::<()>();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut head = Vec::new();
+            let mut buffer = [0_u8; 1024];
+            while !head.windows(4).any(|window| window == b"\r\n\r\n") {
+                match stream.read(&mut buffer) {
+                    Ok(0) | Err(_) => break,
+                    Ok(count) => head.extend_from_slice(&buffer[..count]),
+                }
+            }
+            // Answer completely but keep the socket open.
+            stream
+                .write_all(b"HTTP/1.1 204 No Content\r\ncontent-length: 0\r\n\r\n")
+                .expect("response");
+            let _ = hold.recv();
+        });
+        let (status, body) = control_exchange(
+            port,
+            "GET /health HTTP/1.1\r\nhost: 127.0.0.1\r\n\r\n",
+            Some(Duration::from_secs(5)),
+        )
+        .expect("a complete reply must not wait for the socket to close");
+        assert_eq!(status, 204);
+        assert!(body.is_empty());
+        let _ = release.send(());
+        server.join().expect("fixture server");
+    }
+
+    /// The close helper interpolates its session id into a request header
+    /// verbatim — a value that could split or smuggle the line is refused
+    /// before any connection is attempted.
+    #[test]
+    fn session_close_rejects_an_invalid_header_value() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("address").port();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let (release, hold) = std::sync::mpsc::channel::<()>();
+        let server = thread::spawn({
+            let accepts = Arc::clone(&accepts);
+            move || {
+                listener.set_nonblocking(true).expect("nonblocking");
+                while hold.try_recv().is_err() {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            accepts.fetch_add(1, Ordering::SeqCst);
+                            drop(stream);
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            }
+        });
+        let discovery = ConnectorDiscovery {
+            endpoint: format!("http://127.0.0.1:{port}/mcp"),
+            bearer_token: "d".repeat(64),
+            context_headers: Vec::new(),
+            effect_tools: Vec::new(),
+            control_tools: Vec::new(),
+            peer_key: "c".repeat(64),
+        };
+        assert!(connector_close_session(&discovery, "bad\r\ninjected: yes").is_err());
+        assert!(connector_close_session(&discovery, "with space").is_err());
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            0,
+            "no request may be attempted for an invalid header value"
+        );
+        let _ = release.send(());
+        server.join().expect("fixture server");
     }
 }

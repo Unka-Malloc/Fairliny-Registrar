@@ -37,7 +37,6 @@ serde_json = "1"
 # approved, so the payload that comes up is provably the approved one.
 sha2 = "0.10"
 toml = "0.9"
-ureq = "2.10"
 uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
