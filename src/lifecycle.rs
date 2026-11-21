@@ -229,17 +229,18 @@ fn stop() -> Result<Value> {
             .send_bytes(&[])
         {
             Ok(response) if response.status() == 202 => break document,
-            Err(ureq::Error::Transport(_)) if !service_lease_held() => {
-                clean_stale_generation(&document.generation);
-                return Ok(status());
-            }
-            Err(ureq::Error::Transport(_)) => {
-                // A transient connect failure is not evidence that the
-                // process released its state-root lease. Retry until its
-                // lifecycle lock proves exit, or the stop endpoint responds.
+            // Any other outcome — a dead transport or a refused status —
+            // is not evidence the generation exited: the proven peer
+            // answers this well-formed stop only with 202, so a non-202 is
+            // a transient refusal or a foreign answer. Resolve it through
+            // the same lease/stale rules as a transport failure.
+            _ => {
+                if !service_lease_held() {
+                    clean_stale_generation(&document.generation);
+                    return Ok(status());
+                }
                 thread::sleep(Duration::from_millis(25));
             }
-            _ => return Err(anyhow!("mcp_stop_failed")),
         }
     };
     // Drain acknowledged protocol calls, without an arbitrary task deadline.
@@ -355,5 +356,154 @@ mod tests {
         );
         fs::remove_dir_all(root).expect("cleanup");
         fs::remove_dir_all(other_root).expect("cleanup");
+    }
+
+    /// A refused stop exchange is a transient answer, not evidence the
+    /// generation exited: the peer proved itself and still holds its lease,
+    /// so `stop` retries the control request instead of stranding a live
+    /// service on one refused status — the `mcp_stop_failed` regression
+    /// reported by the release loop treated it as fatal.
+    #[test]
+    fn a_refused_stop_retries_until_the_generation_accepts() {
+        use std::{
+            io::Write,
+            net::TcpListener,
+            sync::{
+                Arc,
+                atomic::{AtomicBool, AtomicUsize, Ordering},
+            },
+        };
+
+        let _serial = private_state::STATE_ROOT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let root = env::temp_dir().join(format!("flr-stop-{}", uuid::Uuid::new_v4().simple()));
+        fs::create_dir_all(&root).expect("fixture root");
+        let root = root.canonicalize().expect("canonical root");
+        private_state::set_state_root_override(root.clone());
+        private_state::ensure_private_dir(&root).expect("private root");
+
+        // A minimal stand-in peer: it answers the generation proof honestly
+        // but refuses the first stop request, then accepts the retry.
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("address").port();
+        let peer_key = "c".repeat(64);
+        let stops = Arc::new(AtomicUsize::new(0));
+        let accepted = Arc::new(AtomicBool::new(false));
+        let server = thread::spawn({
+            let peer_key = peer_key.clone();
+            let stops = Arc::clone(&stops);
+            let accepted = Arc::clone(&accepted);
+            move || {
+                for connection in listener.incoming() {
+                    let mut stream = connection.expect("accept");
+                    let mut head = Vec::new();
+                    let mut buffer = [0u8; 4096];
+                    while !head.windows(4).any(|window| window == b"\r\n\r\n") {
+                        match stream.read(&mut buffer) {
+                            Ok(0) | Err(_) => break,
+                            Ok(count) => head.extend_from_slice(&buffer[..count]),
+                        }
+                    }
+                    let head = String::from_utf8_lossy(&head).into_owned();
+                    let mut lines = head.split("\r\n");
+                    let mut request = lines.next().unwrap_or_default().split(' ');
+                    let (method, path) = (
+                        request.next().unwrap_or_default(),
+                        request.next().unwrap_or_default(),
+                    );
+                    let (status, body) = match (method, path) {
+                        ("GET", "/control/peer") => {
+                            let challenge = lines
+                                .find_map(|line| line.strip_prefix("x-flr-peer-challenge: "))
+                                .expect("challenge header")
+                                .to_owned();
+                            ("200 OK", transport::peer_proof(&peer_key, &challenge))
+                        }
+                        ("POST", "/control/stop") => {
+                            if stops.fetch_add(1, Ordering::SeqCst) == 0 {
+                                ("400 Bad Request", String::new())
+                            } else {
+                                accepted.store(true, Ordering::SeqCst);
+                                ("202 Accepted", String::new())
+                            }
+                        }
+                        _ => ("404 Not Found", String::new()),
+                    };
+                    write!(
+                        stream,
+                        "HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .expect("response");
+                    if accepted.load(Ordering::SeqCst) {
+                        return;
+                    }
+                }
+            }
+        });
+
+        let document = transport::DiscoveryDocument {
+            schema_version: "flr.discovery.v1".to_owned(),
+            endpoint: format!("http://127.0.0.1:{port}/mcp"),
+            generation: "a".repeat(32),
+            tokens: std::collections::HashMap::from([("fixture".to_owned(), "d".repeat(64))]),
+            control_token: "b".repeat(64),
+            context_headers: Vec::new(),
+            effect_tools: Vec::new(),
+            control_tools: Vec::new(),
+            peer_key,
+        };
+        private_state::atomic_write_private_text_bounded(
+            &root.join("discovery.json"),
+            &serde_json::to_string(&document).expect("document"),
+            16 * 1024,
+        )
+        .expect("publish discovery");
+
+        // Hold the generation lease on this open file description: flock
+        // conflicts across open file descriptions, so the liveness probe
+        // sees a live generation exactly as it sees a real serve process.
+        let lease = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(root.join("service.lock"))
+            .expect("lease file");
+        lease
+            .try_lock_exclusive()
+            .expect("the fixture holds the lease");
+        assert!(
+            service_lease_held(),
+            "a flock held on another open file description must read as held"
+        );
+
+        let outcome = thread::spawn(stop);
+        for _ in 0..400 {
+            if accepted.load(Ordering::SeqCst) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            accepted.load(Ordering::SeqCst),
+            "the retried stop was never accepted"
+        );
+        drop(lease);
+        let value = outcome
+            .join()
+            .expect("stop thread")
+            .expect("stop resolves once the lease drops");
+        assert_eq!(value["state"], "stopped");
+        assert_eq!(
+            stops.load(Ordering::SeqCst),
+            2,
+            "the refused first exchange was retried, not fatal"
+        );
+        server.join().expect("fixture server");
+
+        private_state::clear_state_root_override();
+        fs::remove_dir_all(&root).expect("cleanup");
     }
 }
