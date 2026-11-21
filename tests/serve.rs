@@ -46,6 +46,33 @@ invoke = ["echo", "{{request}}"]
     )
 }
 
+/// A service block whose backend children carry a distinctive
+/// `FLR_STUB_MARKER`, so a reply can prove which registration's backend
+/// process actually answered it.
+fn marked_service_block(
+    name: &str,
+    callers: &str,
+    control: &str,
+    marker: &str,
+    tools: &str,
+) -> String {
+    format!(
+        r#"[[service]]
+name = "{name}"
+callers = [{callers}]
+{control}
+[service.backend]
+program = "{STUB}"
+args = []
+protocol = "flr.stdio.v1"
+invoke = ["echo", "{{request}}"]
+[service.backend.env]
+FLR_STUB_MARKER = "{marker}"
+{tools}
+"#
+    )
+}
+
 fn tool(name: &str, effect: bool) -> String {
     format!(
         r#"[[service.tools]]
@@ -472,9 +499,11 @@ fn stale_discovery_after_an_owned_service_crash_marks_outcomes_and_stops() {
         std::thread::sleep(std::time::Duration::from_millis(25));
     }
 
-    // A hard kill leaves stale discovery: the connector still reads it, sends
-    // the request, and the lost answer makes the outcome uncertain. Effect
-    // tools forbid replay; the held non-effect call may be retried.
+    // A hard kill leaves stale discovery: the connector still reads it, but
+    // the generation proof fails before the request ever crosses — a dead
+    // or substituted peer sees no Bearer and no payload. Nothing was sent,
+    // so every verdict is the clearly-not-executed, retryable one — even
+    // for an effect tool, which is never resent automatically.
     let mut connector = fixture.connector("fixture");
     let mut input = connector.stdin.take().unwrap();
     let mut output = BufReader::new(connector.stdout.take().unwrap());
@@ -482,28 +511,19 @@ fn stale_discovery_after_an_owned_service_crash_marks_outcomes_and_stops() {
     service.kill().unwrap();
     service.wait().unwrap();
 
-    let uncertain = exchange(
-        &mut input,
-        &mut output,
-        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"fixture_echo","arguments":{"text":"x"}}}),
-    );
-    assert_eq!(
-        uncertain["error"]["data"]["reasonCode"],
-        "mcp_outcome_unknown"
-    );
-    assert_eq!(uncertain["error"]["data"]["requestMayHaveExecuted"], true);
-    assert_eq!(uncertain["error"]["data"]["retryable"], false);
-
-    let retryable = exchange(
-        &mut input,
-        &mut output,
-        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"fixture_hold","arguments":{}}}),
-    );
-    assert_eq!(
-        retryable["error"]["data"]["reasonCode"],
-        "mcp_module_unavailable"
-    );
-    assert_eq!(retryable["error"]["data"]["retryable"], true);
+    for (id, tool) in [(2, "fixture_echo"), (3, "fixture_hold")] {
+        let refused = exchange(
+            &mut input,
+            &mut output,
+            json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":tool,"arguments":{}}}),
+        );
+        assert_eq!(
+            refused["error"]["data"]["reasonCode"],
+            "mcp_module_unavailable"
+        );
+        assert_eq!(refused["error"]["data"]["requestMayHaveExecuted"], false);
+        assert_eq!(refused["error"]["data"]["retryable"], true);
+    }
 
     // The stale lease must not block lifecycle custody: stop recognizes the
     // dead owner and withdraws the publication.
@@ -735,13 +755,63 @@ top_k = 5
 }
 
 #[test]
-fn a_colliding_catalog_refuses_to_serve() {
+fn colliding_tool_names_fail_closed_on_every_serving_path() {
+    // Two upstreams declaring the same tool name is ambiguous routing, so
+    // every serving path refuses it — never first-come-wins — and the
+    // refusal happens before the boundary opens: nothing is published and
+    // the service slot stays free.
     let fixture = Fixture::with_config(Some(format!(
-        "{}\n{}",
+        "{}\n{}\n{}",
         service_block("alpha", r#""fixture""#, "", &tool("shared_tool", false)),
         service_block("beta", r#""fixture""#, "", &tool("shared_tool", false)),
+        service_block("gamma", r#""fixture""#, "", &tool("gamma_tool", false)),
     )));
     let output = fixture.service(&["serve", "--config", fixture.config.to_str().unwrap()]);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("flr_tool_name_collision"),
+        "unexpected refusal: {stderr}"
+    );
+    // A clean third tool cannot rescue the set, and no partial catalog ever
+    // went up: no discovery, no listener, lifecycle still reports stopped.
+    assert!(!fixture.home.join("discovery.json").exists());
+    assert_eq!(fixture.lifecycle("status")["state"], "stopped");
+
+    // The detached path refuses identically — the spawn fails fast and the
+    // same nothing-published state holds.
+    let output = fixture.service(&[
+        "service",
+        "start",
+        "--config",
+        fixture.config.to_str().unwrap(),
+    ]);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("mcp_start_failed"),
+        "unexpected refusal: {stderr}"
+    );
+    assert!(!fixture.home.join("discovery.json").exists());
+    assert_eq!(fixture.lifecycle("status")["state"], "stopped");
+
+    // The collision check binds inside one registration too: a catalog that
+    // names a tool twice is refused exactly like a cross-upstream collision.
+    let duplicate = fixture.root.join("duplicate.toml");
+    fs::write(
+        &duplicate,
+        format!(
+            "[server]\nname = \"dups\"\nversion = \"1\"\n\n{}",
+            service_block(
+                "alpha",
+                r#""fixture""#,
+                "",
+                &[tool("dup_tool", false), tool("dup_tool", false)].concat(),
+            )
+        ),
+    )
+    .unwrap();
+    let output = fixture.service(&["serve", "--config", duplicate.to_str().unwrap()]);
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
@@ -826,12 +896,14 @@ version = "0.1.0"
 
 /// One raw HTTP request against the published endpoint — the loopback
 /// boundary answers and closes (`connection: close`).
-fn raw_post(
+fn raw_request(
+    method: &str,
     address: &str,
+    path: &str,
     headers: &[(&str, &str)],
     body: &str,
 ) -> (u16, BTreeMap<String, String>) {
-    let mut request = String::from("POST /mcp HTTP/1.1\r\n");
+    let mut request = format!("{method} {path} HTTP/1.1\r\n");
     for (name, value) in headers {
         request.push_str(&format!("{name}: {value}\r\n"));
     }
@@ -856,6 +928,15 @@ fn raw_post(
         .map(|(name, value)| (name.trim().to_ascii_lowercase(), value.trim().to_owned()))
         .collect();
     (status, headers)
+}
+
+/// One raw POST against `/mcp` — the shape the admission proofs all share.
+fn raw_post(
+    address: &str,
+    headers: &[(&str, &str)],
+    body: &str,
+) -> (u16, BTreeMap<String, String>) {
+    raw_request("POST", address, "/mcp", headers, body)
 }
 
 #[test]
@@ -960,5 +1041,281 @@ fn the_loopback_boundary_enforces_its_admission_contract() {
         list_body,
     );
     assert_eq!(status, 200, "a session-bound call must succeed");
+    assert_eq!(fixture.lifecycle("stop")["state"], "stopped");
+}
+
+#[test]
+fn look_alike_tools_on_peer_upstreams_route_to_their_own_backends() {
+    // Namespace disambiguation is ownership routing: two upstreams may carry
+    // identically-shaped tools under distinct names, and each call must reach
+    // the backend its name's registration owns — proven by the per-backend
+    // marker each stub child echoes back.
+    let fixture = Fixture::with_config(Some(format!(
+        r#"[server]
+name = "routing"
+version = "0.1.0"
+
+{alpha}
+{beta}
+"#,
+        alpha = marked_service_block(
+            "alpha",
+            r#""fixture""#,
+            "",
+            "alpha-owned",
+            &described_tool("mesh_probe_alpha", "Probe the mesh surface", false),
+        ),
+        beta = marked_service_block(
+            "beta",
+            r#""fixture""#,
+            "",
+            "beta-owned",
+            &described_tool("mesh_probe_beta", "Probe the mesh surface", false),
+        ),
+    )));
+    assert_eq!(fixture.lifecycle("start")["state"], "running");
+    let mut connector = fixture.connector("fixture");
+    let mut input = connector.stdin.take().unwrap();
+    let mut output = BufReader::new(connector.stdout.take().unwrap());
+    initialize(&mut input, &mut output);
+
+    let alpha = exchange(
+        &mut input,
+        &mut output,
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"mesh_probe_alpha","arguments":{"text":"x"}}}),
+    );
+    assert_eq!(
+        alpha["result"]["structuredContent"]["marker"],
+        "alpha-owned"
+    );
+    assert_eq!(
+        alpha["result"]["structuredContent"]["request"]["name"],
+        "mesh_probe_alpha"
+    );
+
+    let beta = exchange(
+        &mut input,
+        &mut output,
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"mesh_probe_beta","arguments":{"text":"y"}}}),
+    );
+    assert_eq!(beta["result"]["structuredContent"]["marker"], "beta-owned");
+    assert_eq!(
+        beta["result"]["structuredContent"]["request"]["name"],
+        "mesh_probe_beta"
+    );
+    drop(input);
+    assert!(connector.wait().unwrap().success());
+    assert_eq!(fixture.lifecycle("stop")["state"], "stopped");
+}
+
+#[test]
+fn bearer_auth_fails_closed_on_every_loopback_route() {
+    // Authentication precedes routing everywhere: no loopback surface —
+    // health, session close, control, or an unknown path — runs any route
+    // logic for a request that has not proven a bearer identity.
+    let fixture = Fixture::new();
+    assert_eq!(fixture.lifecycle("start")["state"], "running");
+    let read_discovery = |fixture: &Fixture| -> Value {
+        serde_json::from_str(&fs::read_to_string(fixture.home.join("discovery.json")).unwrap())
+            .unwrap()
+    };
+    let document = read_discovery(&fixture);
+    let endpoint = document["endpoint"].as_str().unwrap();
+    let address = endpoint
+        .strip_prefix("http://")
+        .and_then(|rest| rest.strip_suffix("/mcp"))
+        .expect("a numeric loopback endpoint");
+    let token = document["tokens"]["fixture"].as_str().unwrap();
+    let host = ("host", address);
+    let json = ("content-type", "application/json");
+    let revision = ("mcp-protocol-version", "2025-06-18");
+    let initialize_body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"raw\",\"version\":\"1\"}}}";
+
+    // Every surface refuses a missing bearer before its route logic runs.
+    let foreign_session = "f".repeat(32);
+    let session_header = ("mcp-session-id", foreign_session.as_str());
+    for (method, path, headers, what) in [
+        ("GET", "/health", vec![host], "health"),
+        (
+            "DELETE",
+            "/mcp",
+            vec![host, session_header],
+            "session close",
+        ),
+        ("POST", "/control/stop", vec![host], "control stop"),
+        (
+            "POST",
+            "/elsewhere",
+            vec![host, json, revision],
+            "unknown path",
+        ),
+    ] {
+        let (status, _) = raw_request(method, address, path, &headers, "");
+        assert_eq!(status, 401, "{what} without a bearer must be refused");
+    }
+
+    // A present but malformed authorization header is equally refused: raw
+    // token, empty value, wrong scheme, lowercase scheme, scheme alone.
+    for header in [
+        token.to_owned(),
+        String::new(),
+        format!("Token {token}"),
+        format!("bearer {token}"),
+        "Bearer".to_owned(),
+    ] {
+        let authorization = ("authorization", header.as_str());
+        let (status, _) = raw_post(address, &[host, authorization, json, revision], initialize_body);
+        assert_eq!(status, 401, "authorization '{header}' must be refused");
+    }
+
+    // A caller bearer is not the control credential: the stop route refuses
+    // it exactly like a wrong token, and the service stays up.
+    let bearer = format!("Bearer {token}");
+    let authorization = ("authorization", bearer.as_str());
+    let (status, _) = raw_request("POST", address, "/control/stop", &[host, authorization], "");
+    assert_eq!(status, 401, "a caller token is not the control token");
+
+    // With a valid bearer the route logic does run: an unknown path is a
+    // routing refusal (404), and session close reaches the session route.
+    let (status, _) = raw_request(
+        "POST",
+        address,
+        "/elsewhere",
+        &[host, authorization, json, revision],
+        initialize_body,
+    );
+    assert_eq!(status, 404, "an authenticated unknown path is a 404");
+    let (status, _) = raw_request("DELETE", address, "/mcp", &[host, authorization, session_header], "");
+    assert_eq!(status, 404, "an authenticated close reaches the route");
+
+    // Bearer credentials are per-generation: a restart mints fresh tokens,
+    // and the previous generation's token fails closed on the new endpoint.
+    assert_eq!(fixture.lifecycle("stop")["state"], "stopped");
+    assert_eq!(fixture.lifecycle("start")["state"], "running");
+    let renewed = read_discovery(&fixture);
+    let endpoint = renewed["endpoint"].as_str().unwrap();
+    let address = endpoint
+        .strip_prefix("http://")
+        .and_then(|rest| rest.strip_suffix("/mcp"))
+        .expect("a numeric loopback endpoint");
+    let fresh_token = renewed["tokens"]["fixture"].as_str().unwrap();
+    let host = ("host", address);
+    let (status, _) = raw_post(address, &[host, authorization, json, revision], initialize_body);
+    assert_eq!(
+        status, 401,
+        "a previous generation's bearer must be refused"
+    );
+    let fresh_bearer = format!("Bearer {fresh_token}");
+    let fresh_authorization = ("authorization", fresh_bearer.as_str());
+    let (status, headers) = raw_post(
+        address,
+        &[host, fresh_authorization, json, revision],
+        initialize_body,
+    );
+    assert_eq!(status, 200, "the current generation's bearer is admitted");
+    assert!(headers.contains_key("mcp-session-id"));
+    assert_eq!(fixture.lifecycle("stop")["state"], "stopped");
+}
+
+#[test]
+fn a_stalled_backend_fault_stays_isolated_to_its_own_registration() {
+    // A wedged upstream child cannot stall the dispatcher: peer
+    // registrations answer on their own backends, and even the stalled
+    // registration keeps serving on a fresh pooled session — the held call
+    // alone waits until the control call releases it.
+    let fixture = Fixture::with_config(Some(format!(
+        r#"[server]
+name = "isolation"
+version = "0.1.0"
+
+{alpha}
+{beta}
+"#,
+        alpha = marked_service_block(
+            "alpha",
+            r#""fixture""#,
+            r#"control = ["fixture_cancel"]"#,
+            "alpha-owned",
+            &[
+                tool("fixture_echo", false),
+                tool("fixture_hold", false),
+                tool("fixture_cancel", true),
+            ]
+            .concat(),
+        ),
+        beta = marked_service_block(
+            "beta",
+            r#""fixture""#,
+            "",
+            "beta-owned",
+            &tool("beta_echo", false)
+        ),
+    )));
+    assert_eq!(fixture.lifecycle("start")["state"], "running");
+    let mut connector = fixture.connector("fixture");
+    let mut input = connector.stdin.take().unwrap();
+    let mut output = BufReader::new(connector.stdout.take().unwrap());
+    initialize(&mut input, &mut output);
+
+    fs::write(fixture.stub_dir.join("hold"), "synthetic hold").unwrap();
+    writeln!(
+        input,
+        "{}",
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"fixture_hold","arguments":{}}})
+    )
+    .unwrap();
+    input.flush().unwrap();
+    wait_for(
+        &fixture.stub_dir.join("hold-started"),
+        "the held call to start",
+    );
+
+    // While alpha's child is wedged: beta's backend answers on its own
+    // marker, and alpha itself still answers on a fresh pooled session.
+    let peer = exchange(
+        &mut input,
+        &mut output,
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"beta_echo","arguments":{}}}),
+    );
+    assert_eq!(peer["result"]["structuredContent"]["marker"], "beta-owned");
+    let own = exchange(
+        &mut input,
+        &mut output,
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"fixture_echo","arguments":{"text":"still-answering"}}}),
+    );
+    assert_eq!(own["result"]["structuredContent"]["marker"], "alpha-owned");
+    assert_eq!(
+        own["result"]["structuredContent"]["request"]["arguments"]["text"],
+        "still-answering"
+    );
+
+    // The control-channel call releases the wedged child; both its reply
+    // and the long-held ordinary call's reply then arrive.
+    writeln!(
+        input,
+        "{}",
+        json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"fixture_cancel","arguments":{}}})
+    )
+    .unwrap();
+    input.flush().unwrap();
+    let mut replies = Vec::new();
+    while replies.len() < 2 {
+        let mut line = String::new();
+        assert!(output.read_line(&mut line).unwrap() > 0);
+        replies.push(serde_json::from_str::<Value>(&line).unwrap());
+    }
+    let held = replies.iter().find(|value| value["id"] == 2).unwrap();
+    assert_eq!(held["result"]["structuredContent"]["marker"], "alpha-owned");
+    assert_eq!(
+        held["result"]["structuredContent"]["request"]["name"],
+        "fixture_hold"
+    );
+    let cancel = replies.iter().find(|value| value["id"] == 5).unwrap();
+    assert_eq!(
+        cancel["result"]["structuredContent"]["request"]["name"],
+        "fixture_cancel"
+    );
+    drop(input);
+    assert!(connector.wait().unwrap().success());
     assert_eq!(fixture.lifecycle("stop")["state"], "stopped");
 }

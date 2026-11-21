@@ -44,6 +44,17 @@ flr connector --caller <provider>                 # stdio bridge for a caller
   catalog, and every omitted entry remains callable. 100+ mounted tools can
   therefore cost a handful of schemas at cold start instead of the whole
   union.
+- **Generic text retrieval** — the same core is a business-free primitive:
+  `TextIndex` scores any caller-supplied text-slice collection with BM25
+  plus a lightweight semantic layer (cosine over padded character
+  trigrams — `deletion` ≈ `delete` across inflections and scripts, no
+  model, no dictionary), and `similarity`/`semantic_similarity` score
+  pairs for deduplication. `retrieval_registration(name, version,
+  callers)` mounts it as an ordinary registration — `text_search` ranks
+  a per-call `documents` collection (`keyword` or `hybrid` mode),
+  `text_similarity` scores a `left`/`right` pair or every pair of a
+  small collection — pure functions over the call payload, bounded and
+  non-effect, admitted under the host's own caller allowlist.
 - **Collision = startup error** — two registrations declaring the same tool
   name refuse the whole config before anything serves. Never first-come-wins.
 - **Backends** — `NativeBackend` pools child processes speaking a bounded
@@ -81,7 +92,10 @@ flr connector --caller <provider>                 # stdio bridge for a caller
 src/wire.rs            JSON-RPC/MCP framing, stdio lines, HTTP bodies
 src/server.rs          the service-neutral engine: initialize, tools/list,
                        tools/search, tools/call, cancellation, bounded frames
-src/search.rs          BM25 index + lightweight semantic rerank + Top-K policy
+src/search.rs          generic BM25 + trigram-semantic retrieval core;
+                       ToolSearchIndex adapter for tools/search, Top-K
+                       projection and the host-mountable
+                       text_search/text_similarity tools
 src/registry.rs        Registration/Registry/ToolSpec/CallerContext/Channel
 src/application.rs     Dispatcher = McpApplication over the Registry
 src/backend/           NativeBackend (pooled child) + InProcessBackend

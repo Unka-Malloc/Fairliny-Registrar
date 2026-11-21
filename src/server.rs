@@ -1,6 +1,7 @@
-use super::{McpMessage, McpRequestId, decode_stdio_line, encode_stdio_line};
+use super::{McpMessage, McpRequestId, decode_stdio_line, encode_http_body, encode_stdio_line};
 use crate::search::{
-    DEFAULT_SEARCH_LIMIT, MAX_SEARCH_LIMIT, MAX_SEARCH_QUERY_BYTES, ToolProjection, ToolSearchIndex,
+    DEFAULT_SEARCH_LIMIT, MAX_SEARCH_LIMIT, MAX_SEARCH_QUERY_BYTES, ToolProjection,
+    ToolSearchIndex, rounded_score,
 };
 use anyhow::{Result, anyhow};
 use serde_json::{Map, Value, json};
@@ -8,6 +9,7 @@ use std::collections::HashMap;
 use std::io::{BufRead, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread;
 
 #[derive(Clone, Debug)]
 pub struct McpServerDefinition {
@@ -146,13 +148,19 @@ impl McpSessionState {
         self.initialized.store(true, Ordering::Release);
     }
 
+    /// The flag one request's cancellation writes to — the same flag the
+    /// admitted call observes. Registration is idempotent: a caller that
+    /// pre-registers at admission (so a cancellation arriving before the
+    /// worker starts is not lost) and the executing call itself share the
+    /// entry rather than overwriting each other.
     fn cancellation(&self, id: &McpRequestId) -> Arc<AtomicBool> {
-        let flag = Arc::new(AtomicBool::new(false));
-        self.cancellations
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .insert(id.clone(), Arc::clone(&flag));
-        flag
+        Arc::clone(
+            self.cancellations
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .entry(id.clone())
+                .or_insert_with(|| Arc::new(AtomicBool::new(false))),
+        )
     }
 
     fn finish(&self, id: &McpRequestId) {
@@ -244,7 +252,8 @@ where
                 None
             }
             McpMessage::Request { id, method, params } => {
-                Some(self.handle_request(session, caller, id, &method, params))
+                let response = self.handle_request(session, caller, id, &method, params);
+                Some(self.bounded(response))
             }
             McpMessage::Response { id, .. } => Some(rpc_error(
                 id,
@@ -252,6 +261,23 @@ where
                 "Invalid Request",
                 Some(json!({"reasonCode": "mcp_response_not_accepted"})),
             )),
+        }
+    }
+
+    /// A response the negotiated frame bound cannot carry becomes an
+    /// explicit protocol error, never an implicit transport failure: a
+    /// caller whose `tools/call`, `tools/list` or `tools/search` answer did
+    /// not fit sees `mcp_result_too_large` under its request id instead of
+    /// a connection that silently dies mid-write.
+    fn bounded(&self, response: McpMessage) -> McpMessage {
+        match encode_http_body(&response, self.definition.max_message_bytes) {
+            Ok(_) => response,
+            Err(_) => rpc_error(
+                response.request_id().cloned(),
+                -32000,
+                "Result too large",
+                Some(json!({"reasonCode": "mcp_result_too_large"})),
+            ),
         }
     }
 
@@ -550,12 +576,6 @@ fn projected_list_params(params: &Map<String, Value>, cap: usize) -> bool {
         && valid_metadata(params)
 }
 
-/// Keep the published score compact and deterministic across serializers
-/// without pretending to more precision than the ranking uses.
-fn rounded_score(score: f64) -> f64 {
-    (score * 1_000_000.0).round() / 1_000_000.0
-}
-
 fn tool_result(value: Value, is_error: bool) -> Value {
     let text = serde_json::to_string(&value).unwrap_or_else(|_| "{}".to_owned());
     json!({
@@ -627,29 +647,143 @@ pub fn read_stdio_frame(reader: &mut impl BufRead, max_bytes: usize) -> McpStdio
     }
 }
 
+/// The bounded execution slots one stdio session admits for `tools/call`:
+/// input reading and cancellation handling stay on the serve loop while at
+/// most this many calls execute, so a handler consuming CPU or upstream
+/// resources never blocks the frames behind it — including its own
+/// cancellation.
+pub(crate) const MAX_STDIO_TOOL_SLOTS: usize = 8;
+
+/// Write one response frame whole: stdout is a serialized channel, so every
+/// producer — the serve loop and every tool worker — completes its frame
+/// under one lock rather than interleaving bytes.
+fn write_stdio_frame<W: Write>(
+    writer: &Mutex<W>,
+    response: &McpMessage,
+    max_bytes: usize,
+) -> Result<()> {
+    let encoded = encode_stdio_line(response, max_bytes)?;
+    let mut writer = writer.lock().unwrap_or_else(|poison| poison.into_inner());
+    writer.write_all(&encoded)?;
+    writer.flush()?;
+    Ok(())
+}
+
+/// One stdio session: reads frames without interruption, settles
+/// notifications and cheap requests inline, and runs `tools/call` on
+/// bounded worker slots so explicit cancellation is processed independently
+/// of tool execution. Responses are matched by request id, authorization
+/// and session state stay on the engine's single `McpSessionState`, and
+/// every admitted call settles — writes its complete answer — before the
+/// loop's writer returns.
 pub fn serve_stdio<A, R, W>(
     engine: &McpServerEngine<A>,
     caller: &A::CallerContext,
     mut reader: R,
-    mut writer: W,
+    writer: W,
 ) -> Result<W>
 where
     A: McpApplication,
     R: BufRead,
-    W: Write,
+    W: Write + Send,
 {
     let session = McpSessionState::default();
-    loop {
-        let response = match read_stdio_frame(&mut reader, engine.definition.max_message_bytes) {
-            McpStdioFrame::Eof => break,
-            McpStdioFrame::Invalid(response) => Some(response),
-            McpStdioFrame::Message(message) => engine.handle(&session, caller, message),
-        };
-        if let Some(response) = response {
-            let encoded = encode_stdio_line(&response, engine.definition.max_message_bytes)?;
-            writer.write_all(&encoded)?;
-            writer.flush()?;
+    let writer = Arc::new(Mutex::new(writer));
+    let max_bytes = engine.definition.max_message_bytes;
+    thread::scope(|scope| -> Result<()> {
+        let mut workers = Vec::<thread::ScopedJoinHandle<'_, Result<()>>>::new();
+        let mut failure = None;
+        loop {
+            // Reap finished workers so their write failures surface and the
+            // slot count reflects work still running.
+            let mut retained = Vec::with_capacity(workers.len());
+            for worker in workers.drain(..) {
+                if worker.is_finished() {
+                    match worker.join() {
+                        Ok(Ok(())) => {}
+                        Ok(Err(error)) => {
+                            failure.get_or_insert(error);
+                        }
+                        Err(_) => {
+                            failure.get_or_insert(anyhow!("mcp_worker_failed"));
+                        }
+                    }
+                } else {
+                    retained.push(worker);
+                }
+            }
+            workers = retained;
+            let message = match read_stdio_frame(&mut reader, max_bytes) {
+                McpStdioFrame::Eof => break,
+                McpStdioFrame::Invalid(response) => {
+                    write_stdio_frame(&writer, &response, max_bytes)?;
+                    continue;
+                }
+                McpStdioFrame::Message(message) => message,
+            };
+            // Only tools/call can block: it takes an execution slot. Every
+            // other frame — cancellation above all — is settled inline, so
+            // a saturated slot set can never starve control traffic.
+            if let McpMessage::Request {
+                ref id, ref method, ..
+            } = message
+                && method == "tools/call"
+            {
+                if workers.len() >= MAX_STDIO_TOOL_SLOTS {
+                    let refused = rpc_error(
+                        Some(id.clone()),
+                        -32000,
+                        "Server overloaded",
+                        Some(json!({
+                            "reasonCode": "mcp_overloaded",
+                            "requestMayHaveExecuted": false,
+                            "retryable": true,
+                            "recovery": "retry_after_recovery",
+                        })),
+                    );
+                    write_stdio_frame(&writer, &refused, max_bytes)?;
+                    continue;
+                }
+                // Register the cancellation flag at admission: a cancel
+                // notification arriving before the worker starts still
+                // marks the same flag the executing call observes.
+                session.cancellation(id);
+                let session = &session;
+                let writer = Arc::clone(&writer);
+                workers.push(scope.spawn(move || -> Result<()> {
+                    if let Some(response) = engine.handle(session, caller, message) {
+                        write_stdio_frame(&writer, &response, max_bytes)?;
+                    }
+                    Ok(())
+                }));
+                continue;
+            }
+            if let Some(response) = engine.handle(&session, caller, message) {
+                write_stdio_frame(&writer, &response, max_bytes)?;
+            }
         }
-    }
+        // Settle admitted work before releasing the writer: a closing stdin
+        // never detaches or abandons a call that was accepted.
+        for worker in workers {
+            match worker.join() {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    failure.get_or_insert(error);
+                }
+                Err(_) => {
+                    failure.get_or_insert(anyhow!("mcp_worker_failed"));
+                }
+            }
+        }
+        match failure {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    })?;
+    // Every worker is joined, so the writer's only owner is this call.
+    let writer = Arc::try_unwrap(writer)
+        .map_err(|_| anyhow!("mcp_writer_still_shared"))?
+        .into_inner()
+        .unwrap_or_else(|poison| poison.into_inner());
     Ok(writer)
 }

@@ -85,6 +85,12 @@ impl Dispatcher {
     pub fn effect_tools(&self) -> Vec<String> {
         self.registry.effect_tools()
     }
+
+    /// Control-channel tool names, published in discovery so the connector
+    /// reserves admission capacity for the path cancellations ride.
+    pub fn control_tools(&self) -> Vec<String> {
+        self.registry.control_tools()
+    }
 }
 
 impl McpApplication for Dispatcher {
