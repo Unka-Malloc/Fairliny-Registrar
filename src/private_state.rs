@@ -52,7 +52,37 @@ pub(crate) fn clear_state_root_override() {
     }
 }
 
+/// Test-only fault injection: while denied, the state root refuses to
+/// resolve as though no override, environment, or platform directory
+/// named one — the resolution-failure evidence paths exercise it.
+#[cfg(test)]
+static STATE_ROOT_RESOLUTION_DENIED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Deny state-root resolution until the returned guard drops — dropping
+/// on a failed assertion too, so one test's fault injection cannot
+/// poison the next under the same process.
+#[cfg(test)]
+pub(crate) fn deny_state_root_resolution() -> StateRootResolutionDenied {
+    STATE_ROOT_RESOLUTION_DENIED.store(true, std::sync::atomic::Ordering::Relaxed);
+    StateRootResolutionDenied
+}
+
+#[cfg(test)]
+pub(crate) struct StateRootResolutionDenied;
+
+#[cfg(test)]
+impl Drop for StateRootResolutionDenied {
+    fn drop(&mut self) {
+        STATE_ROOT_RESOLUTION_DENIED.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 fn resolved_state_root() -> Result<PathBuf> {
+    #[cfg(test)]
+    if STATE_ROOT_RESOLUTION_DENIED.load(std::sync::atomic::Ordering::Relaxed) {
+        return Err(anyhow!("mcp_state_unavailable"));
+    }
     if let Some(override_path) = state_root_override() {
         return Ok(override_path);
     }

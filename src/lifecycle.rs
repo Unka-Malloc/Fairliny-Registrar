@@ -284,7 +284,9 @@ fn service_slot_evidence(attempt: std::io::Result<()>) -> Option<transport::Hold
 fn service_lease_evidence(generation: Option<&str>, endpoint: &str) -> transport::HolderEvidence {
     use transport::HolderEvidence;
     let Ok(root) = private_state::state_root_read_only() else {
-        return HolderEvidence::Free;
+        // A root that cannot resolve at all is the same permanent
+        // evidence failure as an unopenable lock — never a free slot.
+        return HolderEvidence::Inconclusive;
     };
     let lease = match fs::OpenOptions::new()
         .read(true)
@@ -359,6 +361,128 @@ fn service_lease_evidence(generation: Option<&str>, endpoint: &str) -> transport
     }
 }
 
+/// What the verdict's closing observation answers: the lease evidence
+/// and the holder record read under a single housekeeping-marker hold.
+enum ClosingObservation {
+    /// The slot still contends and the record read in the same
+    /// observation is the live holder's declaration the proof ran on —
+    /// or was, and still is, absent.
+    Consistent,
+    /// The proof's record changed mid-proof — erased, rewritten, or
+    /// reduced to residue the observation itself reclaimed — or the
+    /// slot's evidence no longer holds at all. A departed publisher's
+    /// buffered answer lands no verdict.
+    Changed,
+    /// A lock or marker error that is not contention left the state
+    /// root's own evidence unread.
+    Inconclusive,
+}
+
+/// The verdict's closing observation: under one housekeeping-marker
+/// hold it re-verifies the slot's contention, probes the record lease
+/// and reads the holder record, then compares that record against
+/// `proven_record` — the bytes the proof ran on. Splitting the read
+/// from the lease probe is what let a departed publisher through: the
+/// record could still compare equal while the probe that followed
+/// reclaimed it as stale and reported the slot unrecorded. When the
+/// observation itself must reclaim the record — the record lease
+/// already free — and those are the bytes the proof used, the
+/// publisher is gone and the verdict dies, never minted on a buffered
+/// answer.
+fn closing_lease_observation(
+    generation: Option<&str>,
+    endpoint: &str,
+    proven_record: Option<&str>,
+) -> ClosingObservation {
+    use ClosingObservation::{Changed, Consistent, Inconclusive};
+    let Ok(root) = private_state::state_root_read_only() else {
+        // Nothing changed — the evidence simply cannot be read, which
+        // is a permanent condition, not a transition.
+        return Inconclusive;
+    };
+    let lease = match fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(root.join("service.lock"))
+    {
+        Ok(lease) => lease,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Changed,
+        Err(_) => return Inconclusive,
+    };
+    if let Some(evidence) = service_slot_evidence(lease.try_lock_exclusive()) {
+        return match evidence {
+            transport::HolderEvidence::Inconclusive => Inconclusive,
+            _ => Changed,
+        };
+    }
+    let Ok(_marker) = maintenance_marker(&root) else {
+        return Inconclusive;
+    };
+    if let Some(evidence) = service_slot_evidence(lease.try_lock_exclusive()) {
+        return match evidence {
+            transport::HolderEvidence::Inconclusive => Inconclusive,
+            _ => Changed,
+        };
+    }
+    let Ok(holder) = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(root.join(HOLDER_LOCK_FILE))
+    else {
+        return Inconclusive;
+    };
+    match holder.try_lock_exclusive() {
+        // No live owner holds the record lease: whatever the file still
+        // says is residue this observation reclaims — read it first.
+        // When those are the bytes the proof ran on, the publisher
+        // departed mid-proof and the verdict must not land on them.
+        Ok(()) => {
+            let observed = match private_state::read_existing_private_text_bounded(
+                &root.join(HOLDER_RECORD_FILE),
+                4 * 1024,
+            ) {
+                Ok(observed) => observed,
+                Err(_) => return Inconclusive,
+            };
+            let _ = fs::remove_file(root.join(HOLDER_RECORD_FILE));
+            match observed {
+                None if proven_record.is_none() => Consistent,
+                _ => Changed,
+            }
+        }
+        Err(error) if lock_contended(&error) => {
+            // A live writer still owns the record: the verdict stands
+            // only while the same declaration the proof ran on still
+            // names the document — anything else means the holder's
+            // declared identity changed mid-proof.
+            let observed = match private_state::read_existing_private_text_bounded(
+                &root.join(HOLDER_RECORD_FILE),
+                4 * 1024,
+            ) {
+                Ok(observed) => observed,
+                Err(_) => return Inconclusive,
+            };
+            match observed {
+                Some(text)
+                    if matches!(
+                        lease_holder_record(&text),
+                        HolderRecord::Serving {
+                            generation: holder,
+                            endpoint: held,
+                        } if Some(holder.as_str()) == generation && held == endpoint
+                    ) && Some(text.as_str()) == proven_record =>
+                {
+                    Consistent
+                }
+                _ => Changed,
+            }
+        }
+        Err(_) => Inconclusive,
+    }
+}
+
 /// The verdict an inadmissible discovery document earns once its
 /// endpoint and the service lease have both been probed.
 enum ForeignVerdict {
@@ -402,9 +526,22 @@ enum ForeignVerdict {
 /// successor cannot mint the verdict with its last buffered answer.
 fn foreign_document_verdict() -> ForeignVerdict {
     let Ok(path) = transport::discovery_path_read_only() else {
-        return ForeignVerdict::Pending;
+        // The document path fails only with the state root itself — a
+        // permanent condition, never a transition worth waiting on.
+        return ForeignVerdict::Inconclusive;
     };
     let Ok(Some(text)) = private_state::read_existing_private_text_bounded(&path, 16 * 1024) else {
+        // An absent or unreadable document is the startup window only
+        // while the state root's own evidence still reads: a lock or
+        // marker error that is not contention is a permanent condition
+        // and surfaces as inconclusive — never as a wait on a
+        // publication the broken state root can never serialize.
+        if matches!(
+            service_lease_evidence(None, ""),
+            transport::HolderEvidence::Inconclusive
+        ) {
+            return ForeignVerdict::Inconclusive;
+        }
         return ForeignVerdict::Pending;
     };
     if serde_json::from_str::<transport::DiscoveryDocument>(&text)
@@ -497,16 +634,27 @@ fn foreign_document_verdict() -> ForeignVerdict {
     // After the final network exchange the answer could already be a
     // departed publisher's buffered reply: revalidate the document and
     // the lease evidence together before the verdict lands. The closing
-    // check is the evidence probe itself — it re-verifies the lease
-    // under the marker, so a release landing after any earlier held
-    // check reads Free and fails, and a lease that can no longer be
-    // read is inconclusive, never a free slot.
+    // observation reads the record and probes the lease evidence under
+    // the same marker hold — a release landing after any earlier held
+    // check reads Free and fails, a lease that can no longer be read is
+    // inconclusive rather than a free slot, and a record the
+    // observation itself must reclaim is the departed publisher's
+    // residue the verdict may not land on.
     let held = || match service_lease_held() {
         Some(held) => held,
         None => {
             inconclusive.set(true);
             false
         }
+    };
+    let closing = || match closing_lease_observation(generation, endpoint, first_record.as_deref())
+    {
+        ClosingObservation::Consistent => true,
+        ClosingObservation::Inconclusive => {
+            inconclusive.set(true);
+            false
+        }
+        ClosingObservation::Changed => false,
     };
     let confirmed = held()
         && same_document()
@@ -515,8 +663,7 @@ fn foreign_document_verdict() -> ForeignVerdict {
         && held()
         && same_owner()
         && same_document()
-        && first_record == record_snapshot()
-        && matches!(evidence(), transport::HolderEvidence::Unknown);
+        && closing();
     if confirmed { verdict } else { pending() }
 }
 
@@ -610,10 +757,11 @@ fn lock_contended(error: &std::io::Error) -> bool {
 /// contention, `Some(false)` for a granted try-lock — or a slot file
 /// that does not exist at all, which nobody can hold — and `None` when
 /// the slot's own state cannot be read: an open or lock error that is
-/// not contention determines nothing and must never report a free slot.
+/// not contention — or a state root that cannot resolve at all —
+/// determines nothing and must never report a free slot.
 fn service_lease_held() -> Option<bool> {
     let Ok(root) = private_state::state_root_read_only() else {
-        return Some(false);
+        return None;
     };
     let lease = match fs::OpenOptions::new()
         .read(true)
@@ -1830,13 +1978,17 @@ mod tests {
     /// lease all end — and `with_successor` decides what the slot shows
     /// afterward: a pre-record claimant's bare hold (the record lease
     /// left free, the bound holder's record now residue) or nobody.
-    /// `accepts` counts the proofs answered; `halt` releases the parked
-    /// thread, which keeps the successor's hold until then.
+    /// `crashed` makes the exit abrupt: the same holds end but no
+    /// teardown runs, so the bound holder's record is left behind
+    /// unerased — the shape a crash, not a clean exit, leaves. `accepts`
+    /// counts the proofs answered; `halt` releases the parked thread,
+    /// which keeps the successor's hold until then.
     fn proving_bound_handoff_then_exit(
         root: &Path,
         peer_key: &str,
         requests: usize,
         with_successor: bool,
+        crashed: bool,
     ) -> (
         u16,
         Arc<AtomicUsize>,
@@ -1879,9 +2031,20 @@ mod tests {
                         // The bound publisher's exit: every hold ends
                         // before the last answer leaves — the record
                         // lease with it — while a pre-record successor's
-                        // bare hold may keep the slot contended.
+                        // bare hold may keep the slot contended. A crash
+                        // ends the same holds but runs no teardown, so
+                        // the record file outlives its owner as residue.
                         drop(listener.take());
-                        drop(lease.take());
+                        if crashed {
+                            let mut lease = lease.take().expect("bound lease");
+                            let holder = lease.holder.take();
+                            let service = lease.service.take();
+                            std::mem::forget(lease);
+                            drop(holder);
+                            drop(service);
+                        } else {
+                            drop(lease.take());
+                        }
                         if with_successor {
                             successor = Some(hold_lease(&root));
                         }
@@ -3108,7 +3271,7 @@ mod tests {
         // Answers all three proofs under the bound record; the slot
         // and the record lease die with the last answer.
         let (port, accepts, halt, server) =
-            proving_bound_handoff_then_exit(&root, &peer_key, 3, false);
+            proving_bound_handoff_then_exit(&root, &peer_key, 3, false, false);
         publish_oversized_keyed(&root, port);
         assert!(
             !foreign_holder_live(),
@@ -3142,7 +3305,7 @@ mod tests {
         // Answers all three proofs under the bound record; the slot
         // changes hands to a recordless holder under the last answer.
         let (port, accepts, halt, server) =
-            proving_bound_handoff_then_exit(&root, &peer_key, 3, true);
+            proving_bound_handoff_then_exit(&root, &peer_key, 3, true, false);
         publish_oversized_keyed(&root, port);
         assert!(
             !foreign_holder_live(),
@@ -3152,6 +3315,42 @@ mod tests {
             accepts.load(Ordering::SeqCst),
             3,
             "the handoff landed inside the final generation proof"
+        );
+
+        halt.store(true, Ordering::SeqCst);
+        server.join().expect("fixture server");
+        private_state::clear_state_root_override();
+        fs::remove_dir_all(&root).expect("cleanup");
+    }
+
+    /// The same handoff through a crash instead of a clean exit: no
+    /// teardown invalidates the record, so the leftover still compares
+    /// equal to the bytes the proof ran on — but the closing
+    /// observation is the probe that finds the record lease free, and
+    /// reclaiming the record the proof used is itself proof the
+    /// publisher is gone. The buffered last answer mints no verdict.
+    #[test]
+    fn a_departed_publishers_leftover_record_mints_no_verdict() {
+        let _serial = private_state::STATE_ROOT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let root = state_root("foreign-bound-crash");
+        let peer_key = "c".repeat(64);
+        // Answers all three proofs under the bound record; the
+        // publisher crashes under the last answer — its record left
+        // behind — while a recordless successor keeps the slot
+        // contended.
+        let (port, accepts, halt, server) =
+            proving_bound_handoff_then_exit(&root, &peer_key, 3, true, true);
+        publish_oversized_keyed(&root, port);
+        assert!(
+            !foreign_holder_live(),
+            "a record the closing observation reclaims is a departed publisher's, never a verdict's"
+        );
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            3,
+            "the crash landed inside the final generation proof"
         );
 
         halt.store(true, Ordering::SeqCst);
@@ -3394,6 +3593,99 @@ mod tests {
         server.join().expect("fixture server");
         private_state::clear_state_root_override();
         fs::remove_dir_all(&root).expect("cleanup");
+    }
+
+    /// A document that is absent or unreadable is the startup window
+    /// only while the state root's own evidence still reads: with the
+    /// slot held and the housekeeping marker unopenable, the verdict
+    /// surfaces the failed read instead of returning a transition no
+    /// wait can resolve — and `service stop` answers the operator
+    /// rather than waiting on a publication the broken marker can
+    /// never serialize.
+    #[test]
+    fn a_missing_document_cannot_hide_unreadable_evidence() {
+        let _serial = private_state::STATE_ROOT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let root = state_root("foreign-missing-document");
+        let _lease = hold_lease(&root);
+        fs::create_dir(root.join("housekeeping.lock")).expect("broken marker");
+
+        assert!(
+            matches!(foreign_document_verdict(), ForeignVerdict::Inconclusive),
+            "an absent document does not turn unreadable evidence into a wait"
+        );
+        // The same answer when the file exists but cannot be read.
+        fs::create_dir(root.join("discovery.json")).expect("unreadable document");
+        assert!(
+            matches!(foreign_document_verdict(), ForeignVerdict::Inconclusive),
+            "an unreadable document does not turn unreadable evidence into a wait"
+        );
+        fs::remove_dir(root.join("discovery.json")).expect("remove document dir");
+
+        // Stop surfaces the same failure instead of waiting forever on
+        // a startup window that cannot resolve.
+        let outcome = thread::spawn(stop);
+        for _ in 0..200 {
+            if outcome.is_finished() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        let error = outcome
+            .join()
+            .expect("stop thread")
+            .expect_err("stop cannot wait on unreadable evidence")
+            .to_string();
+        assert!(
+            error.starts_with("flr_service_evidence_unavailable"),
+            "stop surfaces the failed evidence read, got: {error}"
+        );
+
+        private_state::clear_state_root_override();
+        fs::remove_dir_all(&root).expect("cleanup");
+    }
+
+    /// A state root that cannot resolve at all — no override, no
+    /// environment, no platform directory — is unavailable evidence,
+    /// never a free slot: the lease helpers report it unread and the
+    /// commands answer the operator with the failed read instead of
+    /// reporting a stopped service on evidence nobody could see.
+    #[test]
+    fn an_unresolvable_state_root_is_unavailable_evidence() {
+        let _serial = private_state::STATE_ROOT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let _denied = private_state::deny_state_root_resolution();
+
+        assert_eq!(service_lease_held(), None);
+        assert!(matches!(
+            service_lease_evidence(None, ""),
+            transport::HolderEvidence::Inconclusive
+        ));
+        assert!(matches!(
+            closing_lease_observation(None, "", None),
+            ClosingObservation::Inconclusive
+        ));
+        assert!(matches!(
+            foreign_document_verdict(),
+            ForeignVerdict::Inconclusive
+        ));
+
+        let error = stop()
+            .expect_err("stop cannot report stopped on evidence nobody read")
+            .to_string();
+        assert!(
+            error.starts_with("flr_service_evidence_unavailable"),
+            "stop surfaces the failed evidence read, got: {error}"
+        );
+        let error = start(Path::new("services.toml"))
+            .expect_err("start cannot spawn on evidence nobody read")
+            .to_string();
+        assert!(
+            error.starts_with("flr_service_evidence_unavailable"),
+            "start surfaces the failed evidence read, got: {error}"
+        );
     }
 
     /// A record is nobody's the moment its owner releases the record
