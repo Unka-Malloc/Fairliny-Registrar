@@ -1116,7 +1116,7 @@ fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
 /// request header carry. Only a holder of the owner-only key can produce
 /// it, and each challenge is minted per exchange so a recorded proof is
 /// worthless against the next connection.
-fn peer_proof(peer_key: &str, challenge: &str) -> String {
+pub(crate) fn peer_proof(peer_key: &str, challenge: &str) -> String {
     hex_encode(&hmac_sha256(&hex_decode(peer_key), &hex_decode(challenge)))
 }
 
