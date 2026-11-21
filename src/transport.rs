@@ -2760,6 +2760,11 @@ mod tests {
                         continue;
                     };
                     accepts.fetch_add(1, Ordering::SeqCst);
+                    // A socket accepted off a non-blocking listener
+                    // inherits O_NONBLOCK on BSD/macOS, which would make
+                    // every read below return WouldBlock instead of
+                    // honouring the read timeout.
+                    stream.set_nonblocking(false).expect("blocking");
                     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
                     let mut head = Vec::new();
                     let mut buffer = [0_u8; 1024];
