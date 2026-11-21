@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     env, fs,
-    io::{Read, Seek, SeekFrom, Write},
+    io::Read,
     path::Path,
     process::{Command, Stdio},
     thread,
@@ -129,16 +129,27 @@ fn foreign_discovery_published() -> bool {
     }
 }
 
-/// The state-root record a lease holder publishes inside the service
-/// lease file: `flr.holder.v1` names the record contract, then the
+/// The state-root record a lease holder publishes for the service
+/// lease it holds: `flr.holder.v1` names the record contract, then the
 /// holder's generation and endpoint — or `-` while a fresh claim is
-/// still starting and has neither. Every record write happens under
-/// the housekeeping marker, which doubles as the transition lock: a
-/// claimant or cleaner takes it around the acquire-and-declare step,
-/// so a record read under service-lease contention and the marker
-/// belongs to the holder at that moment — never to a dead publisher's
-/// leftover.
+/// still starting and has neither. The record lives in its own file —
+/// never inside the service lease, whose locked byte range a second
+/// handle cannot read on Windows — and it is valid only while a live
+/// owner holds the record lease: a claimant takes `holder.lock` for
+/// its whole holding period and writes under the housekeeping marker,
+/// so a probe that finds the record lease free knows the record is a
+/// dead holder's leftover — never the current lock owner's record —
+/// and a probe that finds it held reads a record the marker proves is
+/// the live holder's.
 const LEASE_RECORD_VERSION: &str = "flr.holder.v1";
+
+/// The state-root file carrying the holder record.
+const HOLDER_RECORD_FILE: &str = "service.holder";
+
+/// The state-root lease file a record-protocol holder keeps for its
+/// whole holding period: the record is owned only while this lock is
+/// contended to outsiders.
+const HOLDER_LOCK_FILE: &str = "holder.lock";
 
 /// What the lease file's holder record says.
 enum HolderRecord {
@@ -173,51 +184,73 @@ fn lease_holder_record(text: &str) -> HolderRecord {
     }
 }
 
-/// Rewrite the lease file's holder record. The caller must hold the
-/// service lease and take the housekeeping marker around the call, so
-/// no probe can read a record mid-transition.
-fn write_lease_record(lease: &fs::File, generation: &str, endpoint: &str) -> Result<()> {
-    lease.set_len(0)?;
-    let mut lease = lease;
-    lease.seek(SeekFrom::Start(0))?;
-    lease.write_all(format!("{LEASE_RECORD_VERSION}\n{generation}\n{endpoint}\n").as_bytes())?;
-    Ok(())
+/// Rewrite the holder record. The caller must hold the service lease
+/// and the record lease and take the housekeeping marker around the
+/// call, so no probe can read a record mid-transition.
+fn write_holder_record(root: &Path, generation: &str, endpoint: &str) -> Result<()> {
+    private_state::atomic_write_private_text_bounded(
+        &root.join(HOLDER_RECORD_FILE),
+        &format!("{LEASE_RECORD_VERSION}\n{generation}\n{endpoint}\n"),
+        4 * 1024,
+    )
 }
 
 /// Take the housekeeping marker, blocking until it is free. Cleaners
 /// hold it across their work; claimants and probes hold it only for a
 /// transition or a read — the marker serializes every holder-record
-/// write against every read.
-fn maintenance_marker(root: &Path) -> Option<fs::File> {
+/// write against every read. A marker that cannot be opened or locked
+/// is not contention: it surfaces as an error, never a silent wait —
+/// and no holder record is trusted or written without it.
+fn maintenance_marker(root: &Path) -> Result<fs::File> {
     let marker = fs::OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
-        .open(root.join("housekeeping.lock"))
-        .ok()?;
-    marker.lock_exclusive().ok()?;
-    Some(marker)
+        .open(root.join("housekeeping.lock"))?;
+    marker.lock_exclusive()?;
+    Ok(marker)
+}
+
+/// Take the record ownership lease, blocking until it is free. A
+/// record-protocol holder keeps it for its whole holding period, so
+/// contention on it is what makes a holder record readable as the live
+/// holder's — the previous holder's lock is released by the OS with its
+/// exit, and only a service-lease owner ever holds it, so the wait can
+/// never deadlock behind a stranger.
+fn holder_lease(root: &Path) -> Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.create(true).read(true).write(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let holder = options.open(root.join(HOLDER_LOCK_FILE))?;
+    holder.lock_exclusive()?;
+    Ok(holder)
 }
 
 /// Declare the serving generation and endpoint this lease belongs to,
 /// under the marker, so lease contention stops being anonymous: a probe
 /// can then bind the holder to the document it answers for instead of
 /// trusting whoever happens to hold the slot.
-fn declare_lease_holder(lease: &fs::File, generation: &str, endpoint: &str) -> Result<()> {
-    let root = private_state::state_root_read_only()?;
-    let _marker = maintenance_marker(&root);
-    write_lease_record(lease, generation, endpoint)
+fn declare_lease_holder(root: &Path, generation: &str, endpoint: &str) -> Result<()> {
+    let _marker = maintenance_marker(root)?;
+    write_holder_record(root, generation, endpoint)
 }
 
 /// What the service lease says about the rejected document's publisher —
 /// the evidence no probed listener can forge. Contention alone says
 /// someone holds the slot; the record says who: a claimant writes its
 /// generation and endpoint under the marker, every probe reads the
-/// record under the same marker, so the two can never interleave. A
-/// held lease with no usable record is a generation that predates
-/// records — present but unverifiable, never evidence a credential may
-/// cross on.
+/// record under the same marker, so the two can never interleave. And
+/// the record is only the live holder's while the record lease is held:
+/// a leftover record no live owner keeps — a crashed holder's residue,
+/// or one a pre-record claimant inherited — is reclaimed under the
+/// marker, never read. A held lease with no valid record is a
+/// generation that predates records — present but unverifiable, never
+/// evidence a credential may cross on.
 fn service_lease_evidence(generation: Option<&str>, endpoint: &str) -> transport::HolderEvidence {
     use transport::HolderEvidence;
     let Ok(root) = private_state::state_root_read_only() else {
@@ -235,23 +268,49 @@ fn service_lease_evidence(generation: Option<&str>, endpoint: &str) -> transport
     }
     // Wait out any transition or cleanup in flight, then re-check the
     // contention that brought us here: the record is only meaningful
-    // while the lease it describes is still held.
-    let _marker = maintenance_marker(&root);
+    // while the lease it describes is still held. A marker that cannot
+    // be taken is not contention — without it no record is trusted.
+    let Ok(_marker) = maintenance_marker(&root) else {
+        return HolderEvidence::Unknown;
+    };
     if lease.try_lock_exclusive().is_ok() {
         return HolderEvidence::Free;
     }
-    let mut text = String::new();
-    let mut reader = &lease;
-    if reader.seek(SeekFrom::Start(0)).is_err() || reader.read_to_string(&mut text).is_err() {
+    let Ok(holder) = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(root.join(HOLDER_LOCK_FILE))
+    else {
         return HolderEvidence::Unknown;
-    }
-    match lease_holder_record(&text) {
-        HolderRecord::Serving {
-            generation: holder,
-            endpoint: held,
-        } if Some(holder.as_str()) == generation && held == endpoint => HolderEvidence::Bound,
-        HolderRecord::Absent => HolderEvidence::Unknown,
-        _ => HolderEvidence::Other,
+    };
+    match holder.try_lock_exclusive() {
+        // No live owner holds the record lease, so whatever the record
+        // file still says is a dead holder's leftover — reclaim it
+        // under the marker and report the holder unrecorded.
+        Ok(()) => {
+            let _ = fs::remove_file(root.join(HOLDER_RECORD_FILE));
+            HolderEvidence::Unknown
+        }
+        Err(error) if lock_contended(&error) => {
+            let Ok(Some(text)) = private_state::read_existing_private_text_bounded(
+                &root.join(HOLDER_RECORD_FILE),
+                4 * 1024,
+            ) else {
+                return HolderEvidence::Other;
+            };
+            match lease_holder_record(&text) {
+                HolderRecord::Serving {
+                    generation: holder,
+                    endpoint: held,
+                } if Some(holder.as_str()) == generation && held == endpoint => {
+                    HolderEvidence::Bound
+                }
+                _ => HolderEvidence::Other,
+            }
+        }
+        Err(_) => HolderEvidence::Unknown,
     }
 }
 
@@ -279,23 +338,18 @@ enum ForeignVerdict {
 /// publishes, while a compatible successor that already owns the lease
 /// simply has not published its own document yet. The tie is the
 /// document's own endpoint probed against the document's own material:
-/// the endpoint must own the document — through the peer key the
-/// document publishes, or through the pre-proof admission signature the
-/// rejecting generation answers with. Anything the probe cannot tie —
-/// a dead port, a squatter's inconclusive reply — is indeterminate,
-/// never a verdict. No caller credential crosses merely because an
-/// endpoint answers or a lease is contended: the holder's own record
-/// must bind the lease owner to the document's generation and endpoint
-/// before a document bearer is sent, and a held lease offering no such
-/// binding is an unverified peer — an actionable answer, not a wait.
-/// And because a probe takes real time, the verdict is owed only to
-/// the generation that proved the document: the file is re-read, the
-/// endpoint re-proved, and the same generation's ownership revalidated
-/// after the final proof — a fresh generation proof for a keyed
-/// document, the lease's own binding for a pre-proof one — so a
-/// publisher that answered and then lost the state root to a
-/// still-unpublished successor cannot mint the verdict with its last
-/// answer.
+/// only the peer key the document publishes can prove ownership — a
+/// document too old to carry one is served by a boundary that can never
+/// prove itself, so it earns the unverified-peer verdict instead, and
+/// no caller credential ever crosses for it. Anything the probe cannot
+/// tie — a dead port, a squatter's inconclusive reply — is
+/// indeterminate, never a verdict. And because a probe takes real time,
+/// the verdict is owed only to the generation that proved the document:
+/// the file is re-read, the endpoint re-proved, and the state root
+/// revalidated after the final exchange — the document unchanged, the
+/// lease still held, the holder record unmoved — so a publisher that
+/// answered and then lost the state root to a still-unpublished
+/// successor cannot mint the verdict with its last buffered answer.
 fn foreign_document_verdict() -> ForeignVerdict {
     let Ok(path) = transport::discovery_path_read_only() else {
         return ForeignVerdict::Pending;
@@ -316,13 +370,8 @@ fn foreign_document_verdict() -> ForeignVerdict {
         .unwrap_or_default();
     let generation = document.get("generation").and_then(Value::as_str);
     let peer_key = document.get("peerKey").and_then(Value::as_str);
-    let bearers: Vec<&str> = document
-        .get("tokens")
-        .and_then(Value::as_object)
-        .map(|tokens| tokens.values().filter_map(Value::as_str).collect())
-        .unwrap_or_default();
     let evidence = || service_lease_evidence(generation, endpoint);
-    let first = transport::endpoint_contract(endpoint, peer_key, &bearers, &evidence);
+    let first = transport::endpoint_contract(endpoint, peer_key, &evidence);
     if !matches!(
         first,
         transport::EndpointContract::Owned | transport::EndpointContract::UnverifiedPeer
@@ -343,24 +392,34 @@ fn foreign_document_verdict() -> ForeignVerdict {
     // publisher's live proof is its ownership — a generation cannot
     // answer and be gone from the lease at once — and the dead port a
     // departed holder leaves behind fails it however the slot
-    // re-fills. For a pre-proof document the lease's own record is the
-    // only binding that ever existed, so it must still name this
-    // generation; a successor claiming the slot rewrites the record
+    // re-fills. For a pre-proof document no proof exists, so the
+    // unverified verdict stands only while the state root still cannot
+    // name the peer: a successor claiming the slot rewrites the record
     // and the verdict dies with it.
     let same_owner = || match verdict {
         ForeignVerdict::Upgrade => match peer_key {
             Some(key) => transport::prove_service_generation(endpoint, key),
-            None => matches!(evidence(), transport::HolderEvidence::Bound),
+            None => false,
         },
-        ForeignVerdict::Unverified => matches!(evidence(), transport::HolderEvidence::Unknown),
+        ForeignVerdict::Unverified => matches!(
+            evidence(),
+            transport::HolderEvidence::Bound | transport::HolderEvidence::Unknown
+        ),
         ForeignVerdict::Pending => false,
     };
+    // After the final network exchange the answer could already be a
+    // departed publisher's buffered reply: revalidate the document, the
+    // lease, and that the holder record has not moved to another
+    // claimant before the verdict lands.
     let confirmed = service_lease_held()
         && same_document()
-        && transport::endpoint_contract(endpoint, peer_key, &bearers, &evidence) == first
+        && transport::endpoint_contract(endpoint, peer_key, &evidence) == first
         && same_document()
         && service_lease_held()
-        && same_owner();
+        && same_owner()
+        && same_document()
+        && service_lease_held()
+        && !matches!(evidence(), transport::HolderEvidence::Other);
     if confirmed {
         verdict
     } else {
@@ -373,26 +432,20 @@ fn foreign_holder_live() -> bool {
     matches!(foreign_document_verdict(), ForeignVerdict::Upgrade)
 }
 
-/// Reclaim a document this binary cannot admit once the lease is
-/// demonstrably free — the same stale-publication cleanup a readable
-/// document earns, keyed on inadmissibility rather than generation. The
-/// lease stays held across classification and deletion: a replacement
-/// publishing between a lock-free check and the removal would otherwise
-/// lose its fresh document to stale cleanup.
-///
-/// Housekeeping declares its hold on the service lease through a marker
-/// lease of its own: a serve child contending on `service.lock` can
-/// then tell a bounded cleaner — which signals through
-/// `housekeeping.lock` — from a serving owner and waits the cleaner out
-/// however long the hold runs. The marker is try-locked before the
-/// service lease and released by the OS if the holder dies, so the
-/// signal can never go stale; declared first so it outlives the service
-/// lease at drop, never leaving a window of unexplained contention.
-/// The same marker serializes every holder-record transition: whoever
-/// erases or writes the lease file's record holds it, so a probe that
-/// reads under service-lease contention takes the marker first and can
-/// never observe a record mid-handoff.
-fn housekeeping_lease(root: &Path) -> Option<fs::File> {
+/// Try the housekeeping marker: `Some` when taken, `None` while another
+/// transition or cleanup holds it. The marker declares a hold on the
+/// service lease: a serve child contending on `service.lock` can tell
+/// a bounded cleaner — which signals through `housekeeping.lock` — from
+/// a serving owner and waits the cleaner out however long the hold
+/// runs. The marker is released by the OS if the holder dies, so the
+/// signal can never go stale; the same marker serializes every
+/// holder-record transition, so a probe reading the record under
+/// service-lease contention takes the marker first and never observes
+/// a record mid-handoff. A marker that cannot be opened or locked is a
+/// permanent condition — not contention — and surfaces as an error so
+/// a claimant fails fast instead of waiting forever on a hold that is
+/// nobody's.
+fn housekeeping_lease(root: &Path) -> std::io::Result<Option<fs::File>> {
     let mut options = fs::OpenOptions::new();
     options.create(true).read(true).write(true).truncate(false);
     #[cfg(unix)]
@@ -400,16 +453,25 @@ fn housekeeping_lease(root: &Path) -> Option<fs::File> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let housekeeping = options.open(root.join("housekeeping.lock")).ok()?;
-    housekeeping.try_lock_exclusive().ok()?;
-    Some(housekeeping)
+    let housekeeping = options.open(root.join("housekeeping.lock"))?;
+    match housekeeping.try_lock_exclusive() {
+        Ok(()) => Ok(Some(housekeeping)),
+        Err(error) if lock_contended(&error) => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
+/// Reclaim a document this binary cannot admit once the lease is
+/// demonstrably free — the same stale-publication cleanup a readable
+/// document earns, keyed on inadmissibility rather than generation. The
+/// lease stays held across classification and deletion: a replacement
+/// publishing between a lock-free check and the removal would otherwise
+/// lose its fresh document to stale cleanup.
 fn clean_stale_foreign_discovery() {
     let Ok(root) = private_state::state_root_read_only() else {
         return;
     };
-    let Some(_housekeeping) = housekeeping_lease(&root) else {
+    let Ok(Some(_housekeeping)) = housekeeping_lease(&root) else {
         return;
     };
     let Ok(lease) = fs::OpenOptions::new()
@@ -422,9 +484,9 @@ fn clean_stale_foreign_discovery() {
     if lease.try_lock_exclusive().is_err() {
         return;
     }
-    // The slot was free, so the record it still carries is a dead
-    // holder's leftover — erase it under the marker.
-    let _ = lease.set_len(0);
+    // The slot was free, so the record a dead holder left behind is
+    // residue — erase it under the marker.
+    let _ = fs::remove_file(root.join(HOLDER_RECORD_FILE));
     if foreign_discovery_published()
         && let Ok(path) = transport::discovery_path_read_only()
     {
@@ -468,6 +530,18 @@ fn service_lease_held() -> bool {
     }
 }
 
+/// The pair of OS leases a serving generation holds: `_service` is the
+/// service slot itself, `_holder` is the record ownership lease — kept
+/// for the whole holding period so a probe can tell a live holder's
+/// record from a dead one's leftover. Drop order matters: the service
+/// lease releases first, so a free slot never advertises a live record
+/// owner.
+#[derive(Debug)]
+struct ServiceLease {
+    _service: fs::File,
+    _holder: fs::File,
+}
+
 /// Claim the service lease for a serving generation. Contention is
 /// classified by who holds it: housekeeping — stale-discovery reclaim —
 /// declares its hold through its own marker lease, and a child spawned
@@ -477,15 +551,17 @@ fn service_lease_held() -> bool {
 /// or another process's liveness probe — is retried across a short
 /// absorption window; a lease still contended when it ends is a
 /// genuinely running service and surfaces `mcp_service_already_running`
-/// as before.
+/// as before. A marker that cannot be opened or locked is not
+/// contention: the error propagates so the child dies fast and the
+/// detached starter sees the failure instead of waiting forever.
 ///
 /// The claim also declares its hold: the moment the lease is won, the
-/// stale record a dead holder left behind is erased and replaced with
-/// the claiming record — generation and endpoint follow once the
-/// service binds them. The whole acquire-and-declare step runs under
-/// the housekeeping marker, so a probe reading the record under
-/// contention can never observe the handoff.
-fn claim_service_lease(root: &Path) -> Result<fs::File> {
+/// record ownership lease is taken and the claiming record written —
+/// generation and endpoint follow once the service binds them. The
+/// whole acquire-and-declare step runs under the housekeeping marker,
+/// so a probe reading the record under contention can never observe
+/// the handoff.
+fn claim_service_lease(root: &Path) -> Result<ServiceLease> {
     let mut options = fs::OpenOptions::new();
     options.create(true).read(true).write(true).truncate(false);
     #[cfg(unix)]
@@ -499,14 +575,18 @@ fn claim_service_lease(root: &Path) -> Result<fs::File> {
         // Take the marker around the acquire-and-declare step: a
         // contended marker means a bounded cleanup — or another claim's
         // transition — and is waited out either way.
-        let Some(_marker) = housekeeping_lease(root) else {
+        let Some(_marker) = housekeeping_lease(root)? else {
             thread::sleep(Duration::from_millis(25));
             continue;
         };
         match lease.try_lock_exclusive() {
             Ok(()) => {
-                write_lease_record(&lease, "-", "")?;
-                return Ok(lease);
+                let holder = holder_lease(root)?;
+                write_holder_record(root, "-", "")?;
+                return Ok(ServiceLease {
+                    _service: lease,
+                    _holder: holder,
+                });
             }
             Err(error) if lock_contended(&error) => {
                 if attempts >= 80 {
@@ -528,7 +608,7 @@ fn clean_stale_generation(generation: &str) {
     let Ok(root) = private_state::state_root_read_only() else {
         return;
     };
-    let Some(_housekeeping) = housekeeping_lease(&root) else {
+    let Ok(Some(_housekeeping)) = housekeeping_lease(&root) else {
         return;
     };
     let Ok(lease) = fs::OpenOptions::new()
@@ -541,9 +621,9 @@ fn clean_stale_generation(generation: &str) {
     if lease.try_lock_exclusive().is_err() {
         return;
     }
-    // The slot was free, so the record it still carries is a dead
-    // holder's leftover — erase it under the marker.
-    let _ = lease.set_len(0);
+    // The slot was free, so the record a dead holder left behind is
+    // residue — erase it under the marker.
+    let _ = fs::remove_file(root.join(HOLDER_RECORD_FILE));
     if current().is_some_and(|value| value.generation == generation)
         && let Ok(path) = transport::discovery_path_read_only()
     {
@@ -792,7 +872,7 @@ pub fn serve(config: &Path) -> Result<Value> {
     // Bind the holder's identity to the lease it claims: a probe that
     // finds this slot contended can then tell the serving generation
     // from an anonymous one instead of trusting whoever holds it.
-    declare_lease_holder(&lease, &service.generation, service.endpoint())?;
+    declare_lease_holder(&root, &service.generation, service.endpoint())?;
     // Park until the generation's own signal: a control-stop request or the
     // listener thread ending. No poll loop — the signals fire exactly once.
     service.wait_exit();
@@ -1505,12 +1585,16 @@ mod tests {
     /// description — a successor that claimed the slot without ever
     /// publishing — while its listener dies with the generation. The
     /// slot stays held the whole time; only the holder changed.
-    /// `accepts` counts the proofs answered; `halt` releases the parked
-    /// thread, which keeps the successor's hold until then.
+    /// `declared` makes the successor a record-protocol claimant — it
+    /// holds the record lease and publishes a claiming record — while a
+    /// bare successor stands in for a pre-record claim. `accepts` counts
+    /// the proofs answered; `halt` releases the parked thread, which
+    /// keeps the successor's hold until then.
     fn proving_handoff_then_exit(
         root: &Path,
         peer_key: &str,
         requests: usize,
+        declared: bool,
     ) -> (
         u16,
         Arc<AtomicUsize>,
@@ -1529,6 +1613,7 @@ mod tests {
             move || {
                 let mut listener = Some(listener);
                 let mut lease = Some(hold_lease(&root));
+                let mut successor: Option<ServiceLease> = None;
                 for index in 0..requests {
                     let Ok((mut stream, _)) = listener.as_ref().expect("listener").accept() else {
                         break;
@@ -1551,7 +1636,11 @@ mod tests {
                         // fresh lock — no republication anywhere.
                         drop(listener.take());
                         drop(lease.take());
-                        lease = Some(hold_lease(&root));
+                        if declared {
+                            successor = Some(hold_lease_claiming(&root));
+                        } else {
+                            lease = Some(hold_lease(&root));
+                        }
                     }
                     let _ = write!(
                         stream,
@@ -1562,6 +1651,7 @@ mod tests {
                 while !halt.load(Ordering::SeqCst) {
                     thread::sleep(Duration::from_millis(5));
                 }
+                drop(successor);
             }
         });
         (port, accepts, halt, handle)
@@ -1585,21 +1675,25 @@ mod tests {
     }
 
     /// `hold_lease` plus the holder record a serving generation declares
-    /// under the marker: the lease names `generation` at `endpoint`, so
-    /// probes can bind the holder to the document it answers for.
-    fn hold_lease_as(root: &Path, generation: &str, endpoint: &str) -> fs::File {
+    /// under the marker — and the record ownership lease a
+    /// record-protocol holder keeps: the lease names `generation` at
+    /// `endpoint`, so probes can bind the holder to the document it
+    /// answers for.
+    fn hold_lease_as(root: &Path, generation: &str, endpoint: &str) -> ServiceLease {
         let lease = hold_lease(root);
-        declare_lease_holder(&lease, generation, endpoint).expect("declare the holder");
-        lease
+        let holder = holder_lease(root).expect("record lease");
+        declare_lease_holder(root, generation, endpoint).expect("declare the holder");
+        ServiceLease {
+            _service: lease,
+            _holder: holder,
+        }
     }
 
     /// `hold_lease` plus the claiming record a fresh claimant writes the
     /// moment it wins the slot: the lease is owned, but the holder has
     /// not yet declared the generation it will publish.
-    fn hold_lease_claiming(root: &Path) -> fs::File {
-        let lease = hold_lease(root);
-        declare_lease_holder(&lease, "-", "").expect("declare the claim");
-        lease
+    fn hold_lease_claiming(root: &Path) -> ServiceLease {
+        hold_lease_as(root, "-", "")
     }
 
     /// The endpoint a fixture document on `port` publishes.
@@ -2060,21 +2154,18 @@ mod tests {
 
     /// A document on the previous contract under a held lease is a
     /// definitive verdict, not a wait: the holder never republishes a
-    /// document this binary can admit, so stop must surface the upgrade
-    /// direction instead of waiting for the old generation to exit or
-    /// republish — the hang the upgrade path hit. The verdict is tied to
-    /// the holder two ways: the lease record binds the holder to the
-    /// document's generation and endpoint, and the fixture then stands
-    /// in for the live previous-contract listener by answering that
-    /// generation's admission signature and discriminating the
-    /// document's caller credential from a stranger's.
+    /// document this binary can admit, and a previous-contract boundary
+    /// cannot prove itself on a connection, so the verdict is the
+    /// credential-free unverified peer — the operator is told to stop
+    /// the peer with the binary that started it — and no credential
+    /// crosses while it decides.
     #[test]
     fn a_pre_upgrade_document_fails_stop_with_direction() {
         let _serial = private_state::STATE_ROOT_TEST_LOCK
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         let root = state_root("stop-foreign");
-        let (port, _accepts, _bearers, halt, server) = legacy_boundary(
+        let (port, _accepts, bearers, halt, server) = legacy_boundary(
             Duration::ZERO,
             CredentialGate::Exact(legacy_bearer()),
             "204 No Content",
@@ -2098,8 +2189,13 @@ mod tests {
             .expect("stop thread")
             .expect_err("the previous contract fails with direction");
         assert!(
-            error.to_string().starts_with("flr_service_peer_upgrade"),
-            "the verdict must direct the operator to the installed binary"
+            error.to_string().starts_with("flr_service_peer_unverified"),
+            "an unprovable peer earns the unverified direction, never the credential"
+        );
+        assert_eq!(
+            bearers.load(Ordering::SeqCst),
+            0,
+            "the document's bearer never crossed to the unprovable peer"
         );
 
         drop(lease);
@@ -2201,10 +2297,10 @@ mod tests {
         // The lease holder is the document's own serving generation: its
         // record is re-declared as the document's endpoint moves so the
         // binding stays Bound across every subcase.
-        let lease = hold_lease(&root);
         let generation = "a".repeat(32);
-        let bind = |lease: &fs::File, port: u16| {
-            declare_lease_holder(lease, &generation, &fixture_endpoint(port)).expect("bind");
+        let lease = hold_lease_as(&root, &generation, &fixture_endpoint(0));
+        let bind = |port: u16| {
+            declare_lease_holder(&root, &generation, &fixture_endpoint(port)).expect("bind");
         };
         let dead_port = {
             let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
@@ -2213,7 +2309,7 @@ mod tests {
             port
         };
         publish_legacy(&root, dead_port);
-        bind(&lease, dead_port);
+        bind(dead_port);
         assert!(
             !foreign_holder_live(),
             "a dead endpoint marks the document a stale leftover"
@@ -2224,7 +2320,7 @@ mod tests {
         // but not yet republished.
         let (port, _stops, halt, server) = proving_service(&"c".repeat(64), "202 Accepted");
         publish_legacy(&root, port);
-        bind(&lease, port);
+        bind(port);
         assert!(
             !foreign_holder_live(),
             "an endpoint proving this contract is a starting holder, not a foreign one"
@@ -2234,95 +2330,91 @@ mod tests {
         // nothing the document names — indeterminate, never a verdict.
         let (refuse_port, halt_refuse, server_refuse) = fixed_reply("404 Not Found");
         publish_legacy(&root, refuse_port);
-        bind(&lease, refuse_port);
+        bind(refuse_port);
         assert!(
             !foreign_holder_live(),
             "an inconclusive reply is indeterminate, not a foreign verdict"
         );
         let (squat_port, _accepts, halt_squat, server_squat) = silent_squatter();
         publish_legacy(&root, squat_port);
-        bind(&lease, squat_port);
+        bind(squat_port);
         assert!(
             !foreign_holder_live(),
             "an unanswered probe is indeterminate, not a foreign verdict"
         );
 
-        // The admission pair alone — the bearer gate's 401 behind the
-        // exact-Host gate's 400 — is a compatibility signal, never
-        // ownership: a mimic that admits every Bearer without knowing
-        // the document's credential is indeterminate.
-        let (mimic_port, _accepts_mimic, _bearers_mimic, halt_mimic, server_mimic) =
+        // A boundary speaking the pre-proof signature — whatever its
+        // bearer gate admits — can never prove it published the
+        // document: the verdict is the unverified peer and no credential
+        // ever crosses to it.
+        let (mimic_port, _accepts_mimic, bearers_mimic, halt_mimic, server_mimic) =
             legacy_boundary(Duration::ZERO, CredentialGate::AnyBearer, "204 No Content");
         publish_legacy(&root, mimic_port);
-        bind(&lease, mimic_port);
+        bind(mimic_port);
         assert!(
-            !foreign_holder_live(),
-            "the status pair without credential discrimination is indeterminate"
+            matches!(foreign_document_verdict(), ForeignVerdict::Unverified),
+            "a mimic of the signature is an unverified peer, never the document's owner"
+        );
+        assert_eq!(
+            bearers_mimic.load(Ordering::SeqCst),
+            0,
+            "no credential crossed to the unverified peer"
         );
 
-        // A gate that admits a credential by shape alone — the
-        // contract's token form, never its identity — cannot fake the
-        // refusal of the same-format control the document never
-        // published.
         let (format_port, _accepts_format, bearers_format, halt_format, server_format) =
             legacy_boundary(Duration::ZERO, CredentialGate::Format, "204 No Content");
         publish_legacy(&root, format_port);
-        bind(&lease, format_port);
+        bind(format_port);
         assert!(
-            !foreign_holder_live(),
-            "a gate that knows the credential's shape but not its secret is indeterminate"
+            matches!(foreign_document_verdict(), ForeignVerdict::Unverified),
+            "a gate that knows the credential's shape is still an unverified peer"
         );
-        assert!(
-            bearers_format.load(Ordering::SeqCst) >= 2,
-            "the bound probe crossed the bearer and its same-format control"
+        assert_eq!(
+            bearers_format.load(Ordering::SeqCst),
+            0,
+            "the probe never sent the bearer or a control to prove the gate"
         );
 
         // So is a compatible boundary that admits a stranger's token
-        // but not the document's: it owns a different publication.
-        let (stranger_port, _accepts_stranger, _bearers_stranger, halt_stranger, server_stranger) =
+        // but not the document's: it owns a different publication — but
+        // it still cannot prove that on any connection.
+        let (stranger_port, _accepts_stranger, bearers_stranger, halt_stranger, server_stranger) =
             legacy_boundary(
                 Duration::ZERO,
                 CredentialGate::Exact("e".repeat(64)),
                 "204 No Content",
             );
         publish_legacy(&root, stranger_port);
-        bind(&lease, stranger_port);
+        bind(stranger_port);
         assert!(
-            !foreign_holder_live(),
-            "a boundary that does not admit the document's bearer is not its publisher"
+            matches!(foreign_document_verdict(), ForeignVerdict::Unverified),
+            "a boundary that cannot prove the document is the unverified peer"
+        );
+        assert_eq!(
+            bearers_stranger.load(Ordering::SeqCst),
+            0,
+            "no credential crossed"
         );
 
-        // Admission is the contract's exact health answer: an endpoint
-        // whose health route faults under the document's own bearer —
-        // a routing or service error, not recognition — is not the
-        // publisher however faithfully it speaks the signature.
-        let (error_port, _accepts_error, _bearers_error, halt_error, server_error) =
-            legacy_boundary(
-                Duration::ZERO,
-                CredentialGate::Exact(legacy_bearer()),
-                "500 Internal Server Error",
-            );
-        publish_legacy(&root, error_port);
-        bind(&lease, error_port);
-        assert!(
-            !foreign_holder_live(),
-            "an errored health answer is not the document bearer's admission"
-        );
-
-        // The endpoint discriminating the document's own bearer from a
-        // stranger's is the ownership a document without a peer key can
-        // demonstrate.
-        let (legacy_port, _accepts_legacy, _bearers_legacy, halt_legacy, server_legacy) =
+        // The same holds for the boundary holding the document's own
+        // credential: the pre-proof signature alone never earns the
+        // upgrade verdict — only a peer key can prove the holder.
+        let (legacy_port, _accepts_legacy, bearers_legacy, halt_legacy, server_legacy) =
             legacy_boundary(
                 Duration::ZERO,
                 CredentialGate::Exact(legacy_bearer()),
                 "204 No Content",
             );
         publish_legacy(&root, legacy_port);
-        bind(&lease, legacy_port);
+        bind(legacy_port);
         assert!(
-            foreign_holder_live(),
-            "discriminating the document's own bearer ties the endpoint to it"
+            matches!(foreign_document_verdict(), ForeignVerdict::Unverified),
+            "a pre-proof boundary is reported unverified, never upgraded on credentials"
+        );
+        assert_eq!(
+            bearers_legacy.load(Ordering::SeqCst),
+            0,
+            "the document's own bearer never crossed"
         );
 
         drop(lease);
@@ -2332,7 +2424,6 @@ mod tests {
         halt_mimic.store(true, Ordering::SeqCst);
         halt_format.store(true, Ordering::SeqCst);
         halt_stranger.store(true, Ordering::SeqCst);
-        halt_error.store(true, Ordering::SeqCst);
         halt_legacy.store(true, Ordering::SeqCst);
         server.join().expect("fixture server");
         server_refuse.join().expect("fixture server");
@@ -2340,7 +2431,6 @@ mod tests {
         server_mimic.join().expect("fixture server");
         server_format.join().expect("fixture server");
         server_stranger.join().expect("fixture server");
-        server_error.join().expect("fixture server");
         server_legacy.join().expect("fixture server");
         private_state::clear_state_root_override();
         fs::remove_dir_all(&root).expect("cleanup");
@@ -2637,7 +2727,7 @@ mod tests {
             !foreign_holder_live(),
             "a claiming successor's window is indeterminate, never a verdict"
         );
-        declare_lease_holder(&lease, &"f".repeat(32), &fixture_endpoint(port))
+        declare_lease_holder(&root, &"f".repeat(32), &fixture_endpoint(port))
             .expect("the successor serves its own generation");
         assert!(
             !foreign_holder_live(),
@@ -2673,7 +2763,7 @@ mod tests {
         let peer_key = "c".repeat(64);
         // Answers both proofs as the document's generation; the slot
         // changes hands under the second answer with no republication.
-        let (port, accepts, halt, server) = proving_handoff_then_exit(&root, &peer_key, 2);
+        let (port, accepts, halt, server) = proving_handoff_then_exit(&root, &peer_key, 2, false);
         publish_oversized_keyed(&root, port);
         assert!(
             !foreign_holder_live(),
@@ -2687,6 +2777,141 @@ mod tests {
 
         halt.store(true, Ordering::SeqCst);
         server.join().expect("fixture server");
+        private_state::clear_state_root_override();
+        fs::remove_dir_all(&root).expect("cleanup");
+    }
+
+    /// Turnover inside the verdict's own final exchange: the proved
+    /// publisher answers the last challenge and is already gone — a
+    /// record-protocol successor holds the slot with its claiming
+    /// record — when the buffered reply arrives. The document and the
+    /// held lease alone must not mint the upgrade verdict: the
+    /// revalidation after the final proof finds the holder record has
+    /// moved to another claimant, and the departed publisher's last
+    /// answer is not a verdict.
+    #[test]
+    fn a_verdict_dies_when_the_holder_changes_during_the_final_proof() {
+        let _serial = private_state::STATE_ROOT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let root = state_root("foreign-final-handoff");
+        let peer_key = "c".repeat(64);
+        // Answers all three proofs as the document's generation; the
+        // slot changes hands to a declaring successor under the last
+        // answer — the probe's closing revalidation window.
+        let (port, accepts, halt, server) = proving_handoff_then_exit(&root, &peer_key, 3, true);
+        publish_oversized_keyed(&root, port);
+        assert!(
+            !foreign_holder_live(),
+            "a record-era successor's claim ends the departed publisher's verdict"
+        );
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            3,
+            "the handoff landed inside the final generation proof"
+        );
+
+        halt.store(true, Ordering::SeqCst);
+        server.join().expect("fixture server");
+        private_state::clear_state_root_override();
+        fs::remove_dir_all(&root).expect("cleanup");
+    }
+
+    /// A record is evidence only while a live owner holds the record
+    /// lease: a crashed holder's leftover — or one a pre-record binary
+    /// inherited with the slot — names a generation nobody owns, and a
+    /// leftover that happens to name the document's own generation is
+    /// just as dead. The probe erases the residue, reports the
+    /// unverified peer, and no credential ever crosses.
+    #[test]
+    fn a_leftover_record_binds_no_holder() {
+        let _serial = private_state::STATE_ROOT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let root = state_root("foreign-leftover-record");
+        let (port, _accepts, bearers, halt, server) = legacy_boundary(
+            Duration::ZERO,
+            CredentialGate::Exact(legacy_bearer()),
+            "204 No Content",
+        );
+        publish_legacy(&root, port);
+        // The rollback: a holder that predates records claims the slot
+        // — a bare service lock — while a crashed generation's record
+        // still sits in the state root.
+        let lease = hold_lease(&root);
+        let record = |generation: &str, endpoint: &str| {
+            private_state::atomic_write_private_text_bounded(
+                &root.join(HOLDER_RECORD_FILE),
+                &format!("{LEASE_RECORD_VERSION}\n{generation}\n{endpoint}\n"),
+                4 * 1024,
+            )
+            .expect("leftover record");
+        };
+        record(&"d".repeat(32), &fixture_endpoint(9));
+        assert!(
+            matches!(foreign_document_verdict(), ForeignVerdict::Unverified),
+            "a record no live owner holds is residue, not evidence"
+        );
+        assert!(
+            !root.join(HOLDER_RECORD_FILE).exists(),
+            "the dead holder's leftover record is reclaimed"
+        );
+
+        // Even a leftover naming the document's own generation and
+        // endpoint binds nobody: the record lease is free, so the
+        // record is nobody's — the peer is still unverified and still
+        // sees no credential.
+        record(&"a".repeat(32), &fixture_endpoint(port));
+        assert!(
+            matches!(foreign_document_verdict(), ForeignVerdict::Unverified),
+            "a leftover record cannot bind a holder that holds no record lease"
+        );
+        assert!(
+            !root.join(HOLDER_RECORD_FILE).exists(),
+            "the forged-binding leftover is reclaimed too"
+        );
+        assert_eq!(
+            bearers.load(Ordering::SeqCst),
+            0,
+            "no credential ever crossed to the unverified peer"
+        );
+
+        drop(lease);
+        halt.store(true, Ordering::SeqCst);
+        server.join().expect("fixture server");
+        private_state::clear_state_root_override();
+        fs::remove_dir_all(&root).expect("cleanup");
+    }
+
+    /// A marker that cannot be taken is not contention: a state root
+    /// whose `housekeeping.lock` cannot even be opened must fail the
+    /// claim fast — a hung claim keeps the detached starter waiting on
+    /// a child that can never serve — and leaves every holder record
+    /// untrusted rather than silently skipped.
+    #[test]
+    fn a_broken_marker_fails_the_claim_fast() {
+        let _serial = private_state::STATE_ROOT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let root = state_root("claim-marker-error");
+        fs::create_dir(root.join("housekeeping.lock")).expect("marker directory");
+        assert!(
+            claim_service_lease(&root).is_err(),
+            "a marker that cannot be opened is a permanent error, not a wait"
+        );
+
+        // The same broken marker withholds trust from every record: a
+        // held lease probes as an unrecorded holder.
+        let lease = hold_lease(&root);
+        assert!(
+            matches!(
+                service_lease_evidence(Some("a".repeat(32).as_str()), &fixture_endpoint(9)),
+                transport::HolderEvidence::Unknown
+            ),
+            "no record is trusted when the marker cannot be taken"
+        );
+        drop(lease);
+
         private_state::clear_state_root_override();
         fs::remove_dir_all(&root).expect("cleanup");
     }
@@ -2709,7 +2934,9 @@ mod tests {
             "204 No Content",
         );
         publish_legacy(&root, port);
-        let housekeeping = housekeeping_lease(&root).expect("the marker is free");
+        let housekeeping = housekeeping_lease(&root)
+            .expect("marker io")
+            .expect("the marker is free");
         let lease = hold_lease(&root);
 
         let probe = thread::spawn(foreign_document_verdict);
@@ -2797,7 +3024,9 @@ mod tests {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         let root = state_root("claim-slow-cleanup");
-        let housekeeping = housekeeping_lease(&root).expect("the marker is free");
+        let housekeeping = housekeeping_lease(&root)
+            .expect("marker io")
+            .expect("the marker is free");
         let lease = hold_lease(&root);
         let claim = thread::spawn({
             let root = root.clone();
@@ -2845,7 +3074,7 @@ mod tests {
             "cleanup must not unlink anything while a holder owns the lease"
         );
         assert_eq!(
-            fs::read_to_string(root.join("service.lock")).expect("holder record"),
+            fs::read_to_string(root.join("service.holder")).expect("holder record"),
             "flr.holder.v1\naaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nhttp://127.0.0.1:9/mcp\n",
             "the live holder's record is not the cleaner's to erase"
         );
@@ -2858,9 +3087,8 @@ mod tests {
             !discovery.exists(),
             "a holderless foreign document is reclaimed"
         );
-        assert_eq!(
-            fs::read_to_string(root.join("service.lock")).expect("lease file"),
-            "",
+        assert!(
+            !root.join("service.holder").exists(),
             "the dead holder's record is reclaimed with its document"
         );
 

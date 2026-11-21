@@ -1472,19 +1472,15 @@ pub(crate) enum EndpointContract {
     /// gone and the document is a stale leftover.
     Dead,
     /// The live endpoint owns the rejected document, proven through the
-    /// document's own material. A document carrying a peer key proves it
-    /// directly: the endpoint answered a fresh challenge HMACed with
-    /// exactly that key, which only the document's publisher holds. A
-    /// document too old to carry one proves it through its caller
-    /// credentials: a compatible boundary that admits the document's own
-    /// bearer and refuses a stranger's discriminates a secret only the
-    /// publisher knows.
+    /// document's own material: the endpoint answered a fresh challenge
+    /// HMACed with exactly the peer key the document publishes, which
+    /// only the document's publisher holds.
     Owned,
-    /// The endpoint answers the pre-proof admission signature under a
-    /// held lease the state root cannot bind to the document — a
-    /// generation that predates holder records. Reported apart so the
-    /// caller can answer the operator with an actionable unverified-peer
-    /// direction; no credential crossed to reach it.
+    /// The endpoint answers the pre-proof admission signature — a
+    /// boundary that can never prove it published the document — so no
+    /// credential may cross to it. Reported apart so the caller can
+    /// answer the operator with an actionable unverified-peer direction;
+    /// no credential crossed to reach it.
     UnverifiedPeer,
     /// The probe could not tie the live endpoint to the rejected
     /// document: no answer, an answer no contract this binary knows, or
@@ -1523,29 +1519,25 @@ pub(crate) enum HolderEvidence {
 /// verified against it ties the live endpoint to the document — and a
 /// keyed document accepts no lesser evidence, because its publisher is
 /// a proof-generation boundary that would have answered the challenge.
-/// `bearers` are the document's caller credentials: for a document too
-/// old to carry a key, the admission pair — the bearer gate's 401
-/// behind the exact-Host gate's 400 — is only a compatibility signal,
-/// and ownership needs the endpoint to discriminate the document's own
-/// bearer from a stranger's. `holder` is ownership evidence independent
-/// of anything the probed listener says — the OS service lease and the
-/// holder record in lifecycle — and it must bind the lease owner to
-/// this document before any credential crosses: lease contention alone
-/// proves nothing about who holds it — a successor claiming the slot
-/// before publishing, or a bounded cleanup — and a port an exited
-/// generation abandoned to a squatter answers the unauthenticated pair
-/// just as well. Only `Bound` evidence — the holder's own record naming
-/// this document's generation and endpoint — lets a bearer leave;
-/// `Unknown` — a held lease with no record — is `UnverifiedPeer` when
-/// the endpoint still answers the boundary signature, and no credential
-/// is sent to reach it. Everything else the probe cannot tie — an
-/// unanswered or inconclusive reply, a proof for another generation's
-/// key, a holder the record assigns elsewhere — is `Indeterminate`, so
-/// a squatter can never mint an upgrade verdict.
+/// `holder` is ownership evidence independent of anything the probed
+/// listener says — the OS service lease and the holder record in
+/// lifecycle: lease contention alone proves nothing about who holds it —
+/// a successor claiming the slot before publishing, or a bounded
+/// cleanup — and a port an exited generation abandoned to a squatter
+/// answers just as well, so `Owned` requires the proof *and* a state
+/// root that does not name another holder. No credential ever crosses:
+/// a document too old to carry a key can only be tied by asking the
+/// endpoint to discriminate its caller bearer, and a bearer sent on a
+/// fresh socket can land on a replacement listener that took the port
+/// in the gap — so a boundary that cannot prove itself gets the
+/// credential-free `UnverifiedPeer` verdict, never the credential.
+/// Everything else the probe cannot tie — an unanswered or inconclusive
+/// reply, a proof for another generation's key, a holder the record
+/// assigns elsewhere — is `Indeterminate`, so a squatter can never mint
+/// an upgrade verdict.
 pub(crate) fn endpoint_contract(
     endpoint: &str,
     peer_key: Option<&str>,
-    bearers: &[&str],
     holder: &dyn Fn() -> HolderEvidence,
 ) -> EndpointContract {
     let Some(port) = control_port(endpoint) else {
@@ -1585,7 +1577,7 @@ pub(crate) fn endpoint_contract(
                 .is_some_and(|(proof, peer_key)| {
                     constant_time_eq(proof, &peer_proof(peer_key, &challenge))
                 });
-            if owned {
+            if owned && matches!(holder(), HolderEvidence::Bound | HolderEvidence::Unknown) {
                 EndpointContract::Owned
             } else {
                 EndpointContract::Indeterminate
@@ -1599,129 +1591,22 @@ pub(crate) fn endpoint_contract(
         // reaches its bearer gate only after the exact-Host gate, so the
         // challenge earns a 401 while a wrong-Host request earns a 400.
         // That ordered pair says the endpoint is a compatible boundary —
-        // never that it published this document. What binds it is the
-        // holder's own record: only while the lease holder declares this
-        // document's generation and endpoint may the document's own
-        // credential material finish the tie. A held lease the record
-        // assigns elsewhere — or one still claiming — is a successor's
-        // window, indeterminate; a held lease with no record at all is
-        // a peer nothing verifies, reported apart with no credential
-        // sent.
+        // never that it published this document, and a boundary of that
+        // generation can never prove that it did: a document credential
+        // sent on a fresh socket could land on a replacement listener
+        // that took the port between the lease check and the connect,
+        // so nothing confidential crosses — the peer is reported
+        // unverified instead. A held lease the record assigns elsewhere
+        // — or one still claiming — is a successor's window,
+        // indeterminate.
         401 => match holder() {
-            HolderEvidence::Bound
-                if foreign_host_gate(port)
-                    && foreign_document_bearer(port, bearers, &|| {
-                        matches!(holder(), HolderEvidence::Bound)
-                    }) =>
-            {
-                EndpointContract::Owned
+            HolderEvidence::Bound | HolderEvidence::Unknown if foreign_host_gate(port) => {
+                EndpointContract::UnverifiedPeer
             }
-            HolderEvidence::Unknown if foreign_host_gate(port) => EndpointContract::UnverifiedPeer,
             _ => EndpointContract::Indeterminate,
         },
         _ => EndpointContract::Indeterminate,
     }
-}
-
-/// The ownership arm of the pre-proof signature: the endpoint admits a
-/// caller credential the rejected document published and refuses a
-/// stranger's — the discrimination only the document's publisher can
-/// make. The status pair alone shows compatibility; this exchange is
-/// what ties the endpoint to the document. No credential crosses on
-/// the endpoint's own say-so or on lease contention alone: `bound` must
-/// place the document's own publisher on the service lease before every
-/// bearer leaves, so a peer nobody owns — or a slot a successor took
-/// over — is never handed the document's secret. Admission is the
-/// contract's exact health answer — a routing, parsing or service
-/// error is not proof the bearer was recognized — and the negative
-/// control stands in the admitted bearer's own format, so a gate that
-/// discriminates credential shape rather than knowledge cannot fake
-/// the refusal that ties the endpoint to the document. Bearers arrive
-/// over an untrusted document, so each is checked for header-safe bytes
-/// before it is written into a request line.
-fn foreign_document_bearer(port: u16, bearers: &[&str], bound: &dyn Fn() -> bool) -> bool {
-    let admitted = bearers
-        .iter()
-        .filter(|bearer| valid_header_value(bearer))
-        .find(|bearer| {
-            bound() && {
-                let request = format!(
-                    "GET /health HTTP/1.1\r\nhost: 127.0.0.1:{port}\r\nauthorization: Bearer {bearer}\r\nconnection: close\r\n\r\n"
-                );
-                control_exchange(port, &request, Some(PEER_PROOF_TIMEOUT))
-                    .is_some_and(|(status, _)| status == 204)
-            }
-        });
-    let Some(bearer) = admitted else {
-        return false;
-    };
-    let stranger = negative_control(bearer, bearers);
-    bound()
-        && {
-            let request = format!(
-                "GET /health HTTP/1.1\r\nhost: 127.0.0.1:{port}\r\nauthorization: Bearer {stranger}\r\nconnection: close\r\n\r\n"
-            );
-            control_exchange(port, &request, Some(PEER_PROOF_TIMEOUT))
-                .is_some_and(|(status, _)| status == 401)
-        }
-}
-
-/// Whether `bearer` is the credential format the pre-proof contract
-/// minted: two concatenated simple-form UUIDv4 strings — 64 lowercase
-/// hex digits with the version nibble at each half's twelfth index and
-/// a variant nibble at each sixteenth.
-fn legacy_bearer_format(bearer: &str) -> bool {
-    let bytes = bearer.as_bytes();
-    bytes.len() == 64
-        && bytes
-            .iter()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(byte))
-        && bytes[12] == b'4'
-        && bytes[44] == b'4'
-        && matches!(bytes[16], b'8' | b'9' | b'a' | b'b')
-        && matches!(bytes[48], b'8' | b'9' | b'a' | b'b')
-}
-
-/// A credential the document never published, in the admitted bearer's
-/// own format. A legacy bearer earns an independently minted pair of
-/// simple UUIDv4s — only a gate that checks identity can refuse it,
-/// while a gate that checks the credential's form admits it exactly
-/// like the real one. Any other shape earns the same-class rotation:
-/// every byte keeps its character class and length while never keeping
-/// its value. Every candidate is checked against the whole published
-/// set so the control can never coincide with a bearer the document
-/// carries.
-fn negative_control(bearer: &str, bearers: &[&str]) -> String {
-    if legacy_bearer_format(bearer) {
-        loop {
-            let control = format!(
-                "{}{}",
-                uuid::Uuid::new_v4().simple(),
-                uuid::Uuid::new_v4().simple()
-            );
-            if !bearers.contains(&control.as_str()) {
-                return control;
-            }
-        }
-    }
-    let rotate = |value: &str| -> String {
-        value
-            .bytes()
-            .map(|byte| match byte {
-                b'0'..=b'9' => b'0' + (byte - b'0' + 1) % 10,
-                b'a'..=b'z' => b'a' + (byte - b'a' + 1) % 26,
-                b'A'..=b'Z' => b'A' + (byte - b'A' + 1) % 26,
-                b'~' => b'!',
-                _ => b'~',
-            })
-            .map(char::from)
-            .collect()
-    };
-    let mut control = rotate(bearer);
-    while bearers.contains(&control.as_str()) {
-        control = rotate(&control);
-    }
-    control
 }
 
 /// The Host-gate arm of the pre-proof admission signature: a request
