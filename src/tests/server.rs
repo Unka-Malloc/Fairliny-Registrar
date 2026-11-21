@@ -1,5 +1,7 @@
 use super::*;
+use std::io::Cursor;
 use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 
 struct FixtureApp;
 
@@ -646,5 +648,249 @@ fn an_invalid_top_k_bound_refuses_engine_construction() {
         .map(|_| ())
         .expect_err("an out-of-range projection must not serve");
         assert_eq!(error.to_string(), "mcp_tool_projection_invalid");
+    }
+}
+/// An application whose catalog entries and tool results are deliberately
+/// larger than the negotiated frame bound.
+struct LoudApp;
+
+impl McpApplication for LoudApp {
+    type CallerContext = String;
+
+    fn tool_catalog(&self) -> Vec<Value> {
+        vec![serde_json::json!({
+            "name":"loud_tool",
+            "description":"x".repeat(6000),
+            "inputSchema":{"type":"object","additionalProperties":false,"properties":{},"required":[]}
+        })]
+    }
+
+    fn validate_tool_arguments(&self, name: &str, arguments: &Map<String, Value>) -> bool {
+        name == "loud_tool" && arguments.is_empty()
+    }
+
+    fn call_tool(
+        &self,
+        _: McpToolCallContext<'_, Self::CallerContext>,
+        _: &str,
+        _: &Map<String, Value>,
+    ) -> std::result::Result<Value, McpApplicationError> {
+        Ok(serde_json::json!({"payload": "y".repeat(6000)}))
+    }
+}
+
+fn loud_engine() -> McpServerEngine<LoudApp> {
+    McpServerEngine::new(
+        McpServerDefinition {
+            protocol_revision: "2025-06-18",
+            compatible_protocol_revisions: &[],
+            server_name: "loud-fixture",
+            server_version: "1.0.0",
+            max_message_bytes: 4096,
+        },
+        LoudApp,
+    )
+    .unwrap()
+}
+
+#[test]
+fn an_oversized_answer_becomes_an_explicit_protocol_error() {
+    let engine = loud_engine();
+    let session = McpSessionState::default();
+    let caller = "caller:loud".to_owned();
+    engine
+        .handle(
+            &session,
+            &caller,
+            McpMessage::request(
+                1_i64,
+                "initialize",
+                Some(object(serde_json::json!({
+                    "protocolVersion":"2025-06-18",
+                    "capabilities":{},
+                    "clientInfo":{"name":"fixture","version":"1"}
+                }))),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+    // Every response-producing tool method reports the same explicit error
+    // under the caller's own request id instead of dying in the transport.
+    for (id, method, params) in [
+        (2_i64, "tools/list", serde_json::json!({})),
+        (3_i64, "tools/search", serde_json::json!({"query":"loud"})),
+        (
+            4_i64,
+            "tools/call",
+            serde_json::json!({"name":"loud_tool","arguments":{}}),
+        ),
+    ] {
+        let response = engine
+            .handle(
+                &session,
+                &caller,
+                McpMessage::request(id, method, Some(object(params))).unwrap(),
+            )
+            .unwrap()
+            .to_value();
+        assert_eq!(response["id"], id, "the error keeps the request id");
+        assert_eq!(response["error"]["code"], -32000);
+        assert_eq!(
+            response["error"]["data"]["reasonCode"], "mcp_result_too_large",
+            "{method} must report a bounded-result error"
+        );
+    }
+}
+
+/// A tool call that returns only once its own cancellation flag was raised
+/// — the proof that the session's input and cancellation handling runs
+/// independently of executing calls.
+struct GateApp;
+
+impl McpApplication for GateApp {
+    type CallerContext = String;
+
+    fn tool_catalog(&self) -> Vec<Value> {
+        vec![serde_json::json!({
+            "name":"gate_tool",
+            "inputSchema":{"type":"object","additionalProperties":false,"properties":{},"required":[]}
+        })]
+    }
+
+    fn validate_tool_arguments(&self, name: &str, arguments: &Map<String, Value>) -> bool {
+        name == "gate_tool" && arguments.is_empty()
+    }
+
+    fn call_tool(
+        &self,
+        context: McpToolCallContext<'_, Self::CallerContext>,
+        name: &str,
+        _: &Map<String, Value>,
+    ) -> std::result::Result<Value, McpApplicationError> {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !context.cancelled.load(Ordering::Acquire) {
+            assert!(
+                Instant::now() < deadline,
+                "the cancellation never reached the executing call"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Ok(serde_json::json!({"tool": name}))
+    }
+}
+
+fn gate_engine() -> McpServerEngine<GateApp> {
+    McpServerEngine::new(
+        McpServerDefinition {
+            protocol_revision: "2025-06-18",
+            compatible_protocol_revisions: &[],
+            server_name: "gate-fixture",
+            server_version: "1.0.0",
+            max_message_bytes: MAX_MCP_FRAME_BYTES,
+        },
+        GateApp,
+    )
+    .unwrap()
+}
+
+fn stdio_frame(value: Value) -> Vec<u8> {
+    let mut frame = value.to_string().into_bytes();
+    frame.push(b'\n');
+    frame
+}
+
+fn responses_by_id(output: &[u8]) -> std::collections::HashMap<i64, Value> {
+    output
+        .split(|byte| *byte == b'\n')
+        .filter(|line| !line.is_empty())
+        .map(|line| serde_json::from_slice::<Value>(line).unwrap())
+        .map(|response| (response["id"].as_i64().unwrap(), response))
+        .collect()
+}
+
+#[test]
+fn stdio_cancellation_is_processed_while_a_call_still_executes() {
+    let engine = gate_engine();
+    let caller = "caller:gate".to_owned();
+    let mut input = Vec::new();
+    input.extend(stdio_frame(serde_json::json!({
+        "jsonrpc":"2.0","id":1,"method":"initialize",
+        "params":{"protocolVersion":"2025-06-18","capabilities":{},
+                  "clientInfo":{"name":"fixture","version":"1"}}
+    })));
+    input.extend(stdio_frame(serde_json::json!({
+        "jsonrpc":"2.0","id":2,"method":"tools/call",
+        "params":{"name":"gate_tool","arguments":{}}
+    })));
+    // The cancellation arrives while the call is still executing: input
+    // processing must not wait on the call to settle.
+    input.extend(stdio_frame(serde_json::json!({
+        "jsonrpc":"2.0","method":"notifications/cancelled",
+        "params":{"requestId":2}
+    })));
+    // Another request settles normally while the cancelled call drains.
+    input.extend(stdio_frame(serde_json::json!({
+        "jsonrpc":"2.0","id":3,"method":"tools/list","params":{}
+    })));
+    let output = serve_stdio(&engine, &caller, Cursor::new(input), Vec::new()).unwrap();
+    let responses = responses_by_id(&output);
+    assert_eq!(
+        responses[&1]["result"]["serverInfo"]["name"],
+        "gate-fixture"
+    );
+    assert_eq!(
+        responses[&2]["error"]["code"], -32800,
+        "the executing call settles as cancelled, not as a lost worker"
+    );
+    assert_eq!(
+        responses[&3]["result"]["tools"][0]["name"], "gate_tool",
+        "a parallel request is served while the cancelled call drains"
+    );
+}
+
+#[test]
+fn stdio_overload_refuses_the_extra_call_with_its_request_id() {
+    let engine = gate_engine();
+    let caller = "caller:gate".to_owned();
+    let mut input = Vec::new();
+    input.extend(stdio_frame(serde_json::json!({
+        "jsonrpc":"2.0","id":1,"method":"initialize",
+        "params":{"protocolVersion":"2025-06-18","capabilities":{},
+                  "clientInfo":{"name":"fixture","version":"1"}}
+    })));
+    // Every execution slot holds a gated call: each blocks until its own
+    // cancellation arrives, so the slots stay occupied deterministically.
+    for id in 2..(2 + MAX_STDIO_TOOL_SLOTS as i64) {
+        input.extend(stdio_frame(serde_json::json!({
+            "jsonrpc":"2.0","id":id,"method":"tools/call",
+            "params":{"name":"gate_tool","arguments":{}}
+        })));
+    }
+    let refused_id = 2 + MAX_STDIO_TOOL_SLOTS as i64;
+    input.extend(stdio_frame(serde_json::json!({
+        "jsonrpc":"2.0","id":refused_id,"method":"tools/call",
+        "params":{"name":"gate_tool","arguments":{}}
+    })));
+    // Control traffic is never saturated: each held call is cancelled and
+    // settles as such, then the loop drains.
+    for id in 2..refused_id {
+        input.extend(stdio_frame(serde_json::json!({
+            "jsonrpc":"2.0","method":"notifications/cancelled",
+            "params":{"requestId":id}
+        })));
+    }
+    let output = serve_stdio(&engine, &caller, Cursor::new(input), Vec::new()).unwrap();
+    let responses = responses_by_id(&output);
+    let refused = &responses[&refused_id];
+    assert_eq!(refused["error"]["code"], -32000);
+    assert_eq!(refused["error"]["data"]["reasonCode"], "mcp_overloaded");
+    assert_eq!(refused["error"]["data"]["requestMayHaveExecuted"], false);
+    assert_eq!(refused["error"]["data"]["retryable"], true);
+    for id in 2..refused_id {
+        assert_eq!(
+            responses[&id]["error"]["code"], -32800,
+            "admitted call {id} settles as cancelled"
+        );
     }
 }

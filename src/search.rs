@@ -1,30 +1,42 @@
-//! Local tool-description retrieval for `tools/search`.
+//! Local text retrieval: a generic Okapi BM25 + lightweight semantic core.
 //!
-//! The index is built once from the served catalog and scored with Okapi
-//! BM25 over each entry's name, description/title and the declared input
-//! schema's property names and prose. It is generic catalog machinery: it
-//! reads only the `name`/`description`/`inputSchema` fields the MCP catalog
-//! already defines and knows nothing about what any tool means.
+//! [`TextIndex`] is the business-free primitive: it scores any caller-owned
+//! collection of text slices — tool catalog entries, knowledge notes, code
+//! fragments — without assuming what a slice means. [`ToolSearchIndex`] is the
+//! one adapter the engine itself needs, weighting `name`, `description` and
+//! declared schema prose so `tools/search` keeps ranking catalog intent.
 //!
-//! The point is cold-start economy: a caller asks in natural language,
-//! receives only the tools that can satisfy the intent — complete catalog
-//! entries, callable as-is — and never has to place the whole union catalog
-//! in its context first.
+//! The semantic layer is deliberately local: padded character trigrams over
+//! the same significant-term stream, compared by cosine. Morphology and word
+//! order stop mattering (`deletion` ≈ `delete`, `suppression` ≈ `supprimer`)
+//! without a model, a network call or a language dictionary, so the score
+//! stays deterministic and cheap enough for per-request collections.
 //!
-//! [`ToolSearchIndex::search`] is the raw BM25 ranking;
-//! [`ToolSearchIndex::search_reranked`] layers a lightweight, local semantic
-//! pass on the BM25 candidates. The pass is a character-trigram cosine over
-//! stopword-filtered tokens — no model, network or host vocabulary — so it
-//! captures morphological and typo proximity while staying deterministic and
-//! cheap enough to run per request.
+//! [`retrieval_registration`] mounts the primitive as an ordinary
+//! registration — `text_search` and `text_similarity`, pure functions over
+//! the call payload — so a host can serve the same core to its own admitted
+//! callers without writing handler plumbing.
+//!
+//! The second adapter is the optional Top-K `tools/list` projection:
+//! [`ToolProjection`] carries the deployment's choice, and
+//! [`ToolSearchIndex::search_reranked`] layers the semantic pass on the BM25
+//! candidate set so a query-bearing `tools/list` returns only the relevant
+//! schemas while `total` still counts every keyword-matching row.
 
-use serde_json::Value;
-use std::collections::{BTreeMap, HashMap};
+use crate::McpApplicationError;
+use crate::backend::InProcessBackend;
+use crate::registry::{Registration, ToolSpec};
+use anyhow::Result;
+use serde_json::{Map, Value, json};
+use std::collections::HashMap;
 
 /// Results returned when the caller does not ask for a bound.
 pub const DEFAULT_SEARCH_LIMIT: usize = 10;
 /// Upper bound on `limit`; a caller cannot ask for more than this per query.
 pub const MAX_SEARCH_LIMIT: usize = 100;
+/// Upper bound on the query text; a longer intent string is refused rather
+/// than truncated, so a typo cannot silently change retrieval.
+pub const MAX_SEARCH_QUERY_BYTES: usize = 1024;
 /// Default size of a `tools/list` Top-K projection.
 pub const DEFAULT_PROJECTION_LIMIT: usize = 10;
 
@@ -45,20 +57,38 @@ pub enum ToolProjection {
     TopK { limit: usize },
 }
 
-/// Upper bound on the query text; a longer intent string is refused rather
-/// than truncated, so a typo cannot silently change retrieval.
-pub const MAX_SEARCH_QUERY_BYTES: usize = 1024;
+/// Bounds on a caller-supplied collection the retrieval tools index for one
+/// call. They are fail-closed admission limits, not hints: an oversized
+/// collection is refused whole rather than partially scored.
+pub const MAX_RETRIEVAL_DOCUMENTS: usize = 512;
+/// Upper bound on one caller-supplied text slice, in bytes.
+pub const MAX_RETRIEVAL_DOCUMENT_BYTES: usize = 64 * 1024;
+/// Upper bound on the total bytes one retrieval call may carry.
+pub const MAX_RETRIEVAL_TOTAL_BYTES: usize = 2 * 1024 * 1024;
+/// All-pairs similarity reports the whole upper triangle, so the collection
+/// it runs on is kept small by declaration.
+pub const MAX_SIMILARITY_DOCUMENTS: usize = 64;
+/// Upper bound on pairs one similarity call may return.
+pub const MAX_SIMILARITY_PAIRS: usize = 256;
+
+/// The tool names [`retrieval_registration`] declares. They are generic by
+/// design — the crate cannot know what a host calls anything else — and a
+/// second registration wanting the same names collides at startup like any
+/// other duplicate.
+pub const TEXT_SEARCH_TOOL: &str = "text_search";
+pub const TEXT_SIMILARITY_TOOL: &str = "text_similarity";
 
 const BM25_K1: f64 = 1.2;
 const BM25_B: f64 = 0.75;
-/// A match in the tool name is a stronger intent signal than one in prose;
-/// `tools/list` descriptions are often generic, names are chosen.
-const NAME_WEIGHT: u32 = 3;
-const DESCRIPTION_WEIGHT: u32 = 2;
-const SCHEMA_WEIGHT: u32 = 1;
+/// How far hybrid retrieval lets semantic evidence outweigh the exact-match
+/// score: semantics rescue paraphrases, BM25 anchors precision.
+const SEMANTIC_BLEND: f64 = 0.85;
+/// Beyond this many rows the hybrid candidate pool is keyword-derived only,
+/// so a large embedded index never pays a full semantic scan per query.
+const SEMANTIC_SCAN_LIMIT: usize = 512;
 
-/// How much the semantic pass can move a candidate relative to its
-/// normalized BM25 score. Kept below 1 so relevance remains the primary
+/// How much the semantic pass can move a projection candidate relative to
+/// its normalized BM25 score. Kept below 1 so relevance remains the primary
 /// signal, while a candidate that is clearly nearer the intent can still
 /// overtake a slightly stronger raw term-frequency match.
 const SEMANTIC_RERANK_WEIGHT: f64 = 0.85;
@@ -67,6 +97,12 @@ const SEMANTIC_RERANK_WEIGHT: f64 = 0.85;
 /// promoted. The candidate bound stays under [`MAX_SEARCH_LIMIT`].
 const RERANK_CANDIDATES_PER_HIT: usize = 4;
 const RERANK_CANDIDATE_FLOOR: usize = 16;
+
+/// A match in the tool name is a stronger intent signal than one in prose;
+/// `tools/list` descriptions are often generic, names are chosen.
+const NAME_WEIGHT: u32 = 3;
+const DESCRIPTION_WEIGHT: u32 = 2;
+const SCHEMA_WEIGHT: u32 = 1;
 
 /// Stable English function words that carry no retrieval signal. Removing
 /// them keeps conversational intent ("what tool can delete a conversation?")
@@ -77,23 +113,48 @@ const STOPWORDS: &[&str] = &[
     "was", "we", "were", "what", "which", "will", "with", "you", "your",
 ];
 
-/// One scored catalog row, identified by its declaration index.
+/// One scored row of a searched collection, identified by its declaration
+/// index.
 #[derive(Clone, Debug, PartialEq)]
-pub struct ToolMatch {
+pub struct ScoredMatch {
     pub index: usize,
     pub score: f64,
 }
 
-/// The ranked matches for one query plus the number of catalog rows that
-/// matched at all, before `limit` truncation.
+/// Kept for the `tools/search` callers the type was first named after.
+pub type ToolMatch = ScoredMatch;
+
+/// The ranked matches for one query plus the number of rows that matched at
+/// all, before `limit` truncation.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SearchResults {
     pub total: usize,
-    pub matches: Vec<ToolMatch>,
+    pub matches: Vec<ScoredMatch>,
 }
 
-/// The immutable BM25 index over one served catalog.
-pub struct ToolSearchIndex {
+/// One caller-owned text fragment feeding an index row. `weight` scales the
+/// fragment's term contribution — a name can outrank prose without the index
+/// knowing what either is. A `weight` of zero contributes nothing.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TextSlice {
+    pub text: String,
+    pub weight: u32,
+}
+
+impl TextSlice {
+    pub fn new(text: impl Into<String>, weight: u32) -> Self {
+        Self {
+            text: text.into(),
+            weight,
+        }
+    }
+}
+
+/// The immutable hybrid index over one caller-supplied collection. It is the
+/// shared core every retrieval surface in this crate ranks with: keyword
+/// scoring is Okapi BM25, semantic scoring is cosine similarity over padded
+/// character trigrams, and neither knows anything about the caller's domain.
+pub struct TextIndex {
     documents: Vec<Document>,
     idf: HashMap<String, f64>,
     average_length: f64,
@@ -102,49 +163,24 @@ pub struct ToolSearchIndex {
 struct Document {
     frequencies: HashMap<String, u32>,
     length: u32,
-    semantics: SemanticVector,
+    semantic: HashMap<String, u32>,
+    semantic_norm: f64,
 }
 
-/// A unit-normalized bag of padded character trigrams. Stored per document so
-/// a rerank only does a dot product; the vector is also small enough that
-/// 100+ tools stay a few hundred kilobytes at most.
-#[derive(Debug, Default)]
-struct SemanticVector {
-    counts: BTreeMap<String, u32>,
-    norm: f64,
-}
-
-impl SemanticVector {
-    fn finalize(counts: BTreeMap<String, u32>) -> Self {
-        let norm = counts
-            .values()
-            .map(|count| f64::from(*count).powi(2))
-            .sum::<f64>()
-            .sqrt();
-        Self { counts, norm }
+impl TextIndex {
+    /// Build the index over plain text slices, each contributing weight 1.
+    pub fn build<T: AsRef<str>>(documents: &[T]) -> Self {
+        Self::build_weighted(
+            &documents
+                .iter()
+                .map(|text| vec![TextSlice::new(text.as_ref(), 1)])
+                .collect::<Vec<_>>(),
+        )
     }
 
-    fn cosine(&self, other: &Self) -> f64 {
-        if self.norm == 0.0 || other.norm == 0.0 {
-            return 0.0;
-        }
-        self.counts
-            .iter()
-            .filter_map(|(feature, count)| {
-                let other = f64::from(*other.counts.get(feature)?);
-                Some(f64::from(*count) * other)
-            })
-            .sum::<f64>()
-            / (self.norm * other.norm)
-    }
-}
-
-impl ToolSearchIndex {
-    /// Build the index from catalog entries in declaration order. Entry
-    /// fields are read defensively: a malformed or missing description just
-    /// contributes no terms rather than failing the service.
-    pub fn build(catalog: &[Value]) -> Self {
-        let documents: Vec<Document> = catalog.iter().map(document).collect();
+    /// Build the index over weighted field sets in declaration order.
+    pub fn build_weighted(documents: &[Vec<TextSlice>]) -> Self {
+        let documents: Vec<Document> = documents.iter().map(|s| document(s)).collect();
         let average_length = if documents.is_empty() {
             0.0
         } else {
@@ -188,10 +224,9 @@ impl ToolSearchIndex {
 
     /// Score every row against `query` and return at most `limit` rows,
     /// ordered by descending BM25 score with declaration order as the
-    /// deterministic tie-break. `total` counts every positively-scored row,
-    /// so a caller can tell "two relevant tools" from "top two of twenty".
+    /// deterministic tie-break. `total` counts every positively-scored row.
     pub fn search(&self, query: &str, limit: usize) -> SearchResults {
-        let mut terms = query_terms(query);
+        let mut terms = significant_terms(query);
         terms.sort();
         terms.dedup();
         let average_length = self.average_length.max(1.0);
@@ -211,7 +246,7 @@ impl ToolSearchIndex {
                     })
                     .sum();
                 if score > 0.0 && score.is_finite() {
-                    matches.push(ToolMatch { index, score });
+                    matches.push(ScoredMatch { index, score });
                 }
             }
             matches.sort_by(|left, right| {
@@ -226,32 +261,361 @@ impl ToolSearchIndex {
         SearchResults { total, matches }
     }
 
-    /// Rerank the BM25 candidate set with a lightweight local semantic
-    /// signal: cosine similarity between the padded character trigrams of
-    /// the query and each candidate's indexed fields. Character trigrams
-    /// capture morphology and small typos (`delete`/`deletion`,
-    /// `conversaton`/`conversation`) without a model, network call or
-    /// language-specific word list.
+    /// Hybrid retrieval: BM25 nominates candidates, then each is rescored as
+    /// `SEMANTIC_BLEND * cosine + (1 - blend) * normalized BM25`. Within
+    /// `SEMANTIC_SCAN_LIMIT` rows the candidate pool is the whole index, so a
+    /// paraphrase sharing no whole token can still surface; larger indexes
+    /// rerank the keyword candidates only.
+    pub fn search_hybrid(&self, query: &str, limit: usize) -> SearchResults {
+        let bound = limit.min(MAX_SEARCH_LIMIT);
+        let query_vector = semantic_vector(query);
+        let query_norm = vector_norm(&query_vector);
+        if query_norm == 0.0 {
+            return SearchResults::default();
+        }
+        let keyword = self.search(query, MAX_SEARCH_LIMIT);
+        let maximum = keyword.matches.first().map_or(0.0, |hit| hit.score);
+        let keyword_scores: HashMap<usize, f64> = keyword
+            .matches
+            .iter()
+            .map(|hit| (hit.index, hit.score / maximum))
+            .collect();
+        let candidates: Vec<usize> = if self.documents.len() <= SEMANTIC_SCAN_LIMIT {
+            (0..self.documents.len()).collect()
+        } else {
+            keyword.matches.iter().map(|hit| hit.index).collect()
+        };
+        let mut matches = Vec::new();
+        for index in candidates {
+            let document = &self.documents[index];
+            let semantic = if document.semantic_norm > 0.0 {
+                dot_product(&query_vector, &document.semantic)
+                    / (query_norm * document.semantic_norm)
+            } else {
+                0.0
+            };
+            let score = SEMANTIC_BLEND * semantic
+                + (1.0 - SEMANTIC_BLEND) * keyword_scores.get(&index).copied().unwrap_or(0.0);
+            if score > 0.0 && score.is_finite() {
+                matches.push(ScoredMatch { index, score });
+            }
+        }
+        matches.sort_by(|left, right| {
+            right
+                .score
+                .total_cmp(&left.score)
+                .then_with(|| left.index.cmp(&right.index))
+        });
+        let total = matches.len();
+        matches.truncate(bound);
+        SearchResults { total, matches }
+    }
+
+    /// Pairwise semantic similarity between two indexed rows — the score a
+    /// deduplication pass thresholds on. Out-of-range indexes return `None`.
+    pub fn similarity(&self, left: usize, right: usize) -> Option<f64> {
+        let left = self.documents.get(left)?;
+        let right = self.documents.get(right)?;
+        if left.semantic_norm == 0.0 || right.semantic_norm == 0.0 {
+            return Some(0.0);
+        }
+        Some(
+            dot_product(&left.semantic, &right.semantic)
+                / (left.semantic_norm * right.semantic_norm),
+        )
+    }
+}
+
+/// One indexed row: its BM25 term frequencies and padded-trigram semantic
+/// vector, both accumulated over the same significant-term stream at the
+/// declared slice weights.
+fn document(slices: &[TextSlice]) -> Document {
+    let mut frequencies = HashMap::new();
+    let mut semantic = HashMap::new();
+    let mut length = 0_u32;
+    for slice in slices.iter().filter(|slice| slice.weight > 0) {
+        for term in significant_terms(&slice.text) {
+            *frequencies.entry(term.clone()).or_default() += slice.weight;
+            length += slice.weight;
+            for trigram in trigrams(&term) {
+                *semantic.entry(trigram).or_default() += slice.weight;
+            }
+        }
+    }
+    let semantic_norm = vector_norm(&semantic);
+    Document {
+        frequencies,
+        length,
+        semantic,
+        semantic_norm,
+    }
+}
+
+/// Semantic similarity of two free texts that never entered an index —
+/// tokenized and vectorized exactly like indexed rows, so the score is
+/// comparable across the two surfaces.
+pub fn semantic_similarity(left: &str, right: &str) -> f64 {
+    cosine(&semantic_vector(left), &semantic_vector(right))
+}
+
+/// Build a host-mountable registration serving the generic primitive: an
+/// admitted caller passes an arbitrary text-slice collection per call and
+/// gets back hybrid rankings (`text_search`) or pairwise semantic similarity
+/// (`text_similarity`). The tools are pure functions over their arguments —
+/// no storage, no ambient state, no host semantics — and neither is
+/// effect-bearing, so a lost answer is safe to retry. The host picks the
+/// service name, version and caller allowlist; admission stays the
+/// registry's job.
+///
+/// Each `documents` item is either a plain string or an object carrying its
+/// text under `text` — the only shapes the primitive recognizes.
+pub fn retrieval_registration(
+    name: impl Into<String>,
+    version: impl Into<String>,
+    callers: Vec<String>,
+) -> Result<Registration> {
+    let search = ToolSpec::declared(
+        TEXT_SEARCH_TOOL,
+        Some("Rank caller-supplied text slices by keyword and semantic relevance to a query"),
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "documents": {"type": "array", "maxItems": MAX_RETRIEVAL_DOCUMENTS},
+                "query": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": MAX_SEARCH_QUERY_BYTES,
+                },
+                "limit": {"type": "integer", "minimum": 1, "maximum": MAX_SEARCH_LIMIT},
+                "mode": {"type": "string", "enum": ["keyword", "hybrid"]},
+            },
+            "required": ["documents", "query"],
+        }),
+        false,
+        false,
+    )?;
+    let similarity = ToolSpec::declared(
+        TEXT_SIMILARITY_TOOL,
+        Some(
+            "Score pairwise semantic similarity across caller-supplied text slices for deduplication",
+        ),
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "documents": {"type": "array", "maxItems": MAX_SIMILARITY_DOCUMENTS},
+                "left": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": MAX_RETRIEVAL_DOCUMENT_BYTES,
+                },
+                "right": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": MAX_RETRIEVAL_DOCUMENT_BYTES,
+                },
+                "limit": {"type": "integer", "minimum": 1, "maximum": MAX_SIMILARITY_PAIRS},
+            },
+        }),
+        false,
+        false,
+    )?;
+    Registration::new(
+        name,
+        version,
+        vec![search, similarity],
+        callers,
+        InProcessBackend::new(|request| match request.tool {
+            TEXT_SEARCH_TOOL => search_documents(request.arguments),
+            TEXT_SIMILARITY_TOOL => similar_documents(request.arguments),
+            _ => Err(McpApplicationError::permanent(
+                "remote_operation_not_allowed",
+                "routing",
+            )),
+        }),
+    )
+}
+
+fn invalid_arguments() -> McpApplicationError {
+    McpApplicationError::permanent("flr_retrieval_arguments_invalid", "argument_validation")
+}
+
+fn search_documents(
+    arguments: &Map<String, Value>,
+) -> std::result::Result<Value, McpApplicationError> {
+    let documents = document_texts(arguments)?;
+    let query = arguments
+        .get("query")
+        .and_then(Value::as_str)
+        .ok_or_else(invalid_arguments)?;
+    let limit = arguments
+        .get("limit")
+        .and_then(Value::as_u64)
+        .unwrap_or(DEFAULT_SEARCH_LIMIT as u64) as usize;
+    let mode = arguments
+        .get("mode")
+        .and_then(Value::as_str)
+        .unwrap_or("hybrid");
+    let index = TextIndex::build(&documents);
+    let found = match mode {
+        "keyword" => index.search(query, limit),
+        _ => index.search_hybrid(query, limit),
+    };
+    Ok(json!({
+        "query": query,
+        "limit": limit.min(MAX_SEARCH_LIMIT),
+        "mode": mode,
+        "total": found.total,
+        "matches": found
+            .matches
+            .iter()
+            .map(|hit| json!({"index": hit.index, "score": rounded_score(hit.score)}))
+            .collect::<Vec<_>>(),
+    }))
+}
+
+fn similar_documents(
+    arguments: &Map<String, Value>,
+) -> std::result::Result<Value, McpApplicationError> {
+    match (arguments.get("left"), arguments.get("right")) {
+        (Some(left), Some(right)) => {
+            let (Some(left), Some(right)) = (left.as_str(), right.as_str()) else {
+                return Err(invalid_arguments());
+            };
+            Ok(json!({"score": rounded_score(semantic_similarity(left, right))}))
+        }
+        (None, None) => {
+            let documents = document_texts(arguments)?;
+            if documents.len() < 2 {
+                return Err(invalid_arguments());
+            }
+            let index = TextIndex::build(&documents);
+            let mut pairs: Vec<(usize, usize, f64)> = Vec::new();
+            for left in 0..documents.len() {
+                for right in (left + 1)..documents.len() {
+                    let score = index.similarity(left, right).unwrap_or(0.0);
+                    pairs.push((left, right, score));
+                }
+            }
+            pairs.sort_by(|a, b| {
+                b.2.total_cmp(&a.2)
+                    .then_with(|| a.0.cmp(&b.0))
+                    .then_with(|| a.1.cmp(&b.1))
+            });
+            let limit = arguments
+                .get("limit")
+                .and_then(Value::as_u64)
+                .unwrap_or(MAX_SIMILARITY_PAIRS as u64) as usize;
+            let total = pairs.len();
+            pairs.truncate(limit.min(MAX_SIMILARITY_PAIRS));
+            Ok(json!({
+                "total": total,
+                "pairs": pairs
+                    .iter()
+                    .map(|(left, right, score)| json!({
+                        "left": left,
+                        "right": right,
+                        "score": rounded_score(*score),
+                    }))
+                    .collect::<Vec<_>>(),
+            }))
+        }
+        _ => Err(invalid_arguments()),
+    }
+}
+
+/// Each collection item is a plain text slice or an object carrying its text
+/// under `text` — the only shapes the primitive recognizes. Anything else,
+/// or a slice over the byte bound, refuses the whole call.
+fn document_texts(
+    arguments: &Map<String, Value>,
+) -> std::result::Result<Vec<String>, McpApplicationError> {
+    let items = arguments
+        .get("documents")
+        .and_then(Value::as_array)
+        .ok_or_else(invalid_arguments)?;
+    let mut texts = Vec::with_capacity(items.len());
+    let mut total_bytes = 0_usize;
+    for item in items {
+        let text = item
+            .as_str()
+            .or_else(|| item.get("text").and_then(Value::as_str))
+            .ok_or_else(invalid_arguments)?;
+        total_bytes += text.len();
+        if text.len() > MAX_RETRIEVAL_DOCUMENT_BYTES || total_bytes > MAX_RETRIEVAL_TOTAL_BYTES {
+            return Err(invalid_arguments());
+        }
+        texts.push(text.to_owned());
+    }
+    Ok(texts)
+}
+
+/// The `tools/search` adapter: one [`TextIndex`] over catalog documents
+/// whose weighted slices are `name`, `title`/`description` and declared
+/// schema prose. The index itself stays blind to what a tool is.
+pub struct ToolSearchIndex {
+    index: TextIndex,
+}
+
+impl ToolSearchIndex {
+    /// Build the index from catalog entries in declaration order. Entry
+    /// fields are read defensively: a malformed or missing description just
+    /// contributes no terms rather than failing the service.
+    pub fn build(catalog: &[Value]) -> Self {
+        let slices: Vec<Vec<TextSlice>> = catalog.iter().map(tool_slices).collect();
+        Self {
+            index: TextIndex::build_weighted(&slices),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.index.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.index.len()
+    }
+
+    /// See [`TextIndex::search`].
+    pub fn search(&self, query: &str, limit: usize) -> SearchResults {
+        self.index.search(query, limit)
+    }
+
+    /// The same catalog ranked by the hybrid score — the generic core's
+    /// semantic layer applied to tool intent. See [`TextIndex::search_hybrid`].
+    pub fn search_hybrid(&self, query: &str, limit: usize) -> SearchResults {
+        self.index.search_hybrid(query, limit)
+    }
+
+    /// Rerank the BM25 candidate set with the semantic pass: cosine
+    /// similarity between the padded character trigrams of the query and
+    /// each candidate's indexed fields. Unlike [`Self::search_hybrid`] the
+    /// pass reorders keyword candidates only — it never admits a row BM25
+    /// scored zero, so `total` still counts every positively-matched row
+    /// and a caller keeps the "top subset of N relevant" distinction a
+    /// `tools/list` projection reports.
     ///
     /// The returned `score` is the normalized BM25 score plus the weighted
-    /// semantic similarity; `total` still counts every BM25-positive row, so
-    /// a caller keeps the "top subset of N relevant" distinction. Ties keep
-    /// declaration order, making repeated queries deterministic.
+    /// semantic similarity. Ties keep declaration order, making repeated
+    /// queries deterministic.
     pub fn search_reranked(&self, query: &str, limit: usize) -> SearchResults {
         let limit = limit.clamp(1, MAX_SEARCH_LIMIT);
         let candidate_limit = limit
             .saturating_mul(RERANK_CANDIDATES_PER_HIT)
             .saturating_add(RERANK_CANDIDATE_FLOOR)
             .clamp(limit, MAX_SEARCH_LIMIT);
-        let candidates = self.search(query, candidate_limit);
-        let mut terms = query_terms(query);
+        let candidates = self.index.search(query, candidate_limit);
+        let mut terms = significant_terms(query);
         terms.sort();
         terms.dedup();
-        let mut counts = BTreeMap::new();
+        let mut query_semantic: HashMap<String, u32> = HashMap::new();
         for term in &terms {
-            add_semantic_features(&mut counts, term, 1);
+            for trigram in trigrams(term) {
+                *query_semantic.entry(trigram).or_default() += 1;
+            }
         }
-        let query_semantics = SemanticVector::finalize(counts);
+        let query_norm = vector_norm(&query_semantic);
         let strongest = candidates
             .matches
             .iter()
@@ -266,8 +630,14 @@ impl ToolSearchIndex {
                 } else {
                     0.0
                 };
-                let semantic = query_semantics.cosine(&self.documents[hit.index].semantics);
-                ToolMatch {
+                let document = &self.index.documents[hit.index];
+                let semantic = if query_norm > 0.0 && document.semantic_norm > 0.0 {
+                    dot_product(&query_semantic, &document.semantic)
+                        / (query_norm * document.semantic_norm)
+                } else {
+                    0.0
+                };
+                ScoredMatch {
                     index: hit.index,
                     score: normalized + SEMANTIC_RERANK_WEIGHT * semantic,
                 }
@@ -293,99 +663,25 @@ impl Default for ToolSearchIndex {
     }
 }
 
-fn document(entry: &Value) -> Document {
-    let mut frequencies = HashMap::new();
-    let mut length = 0_u32;
-    let mut semantics = BTreeMap::new();
+fn tool_slices(entry: &Value) -> Vec<TextSlice> {
+    let mut slices = Vec::new();
     if let Some(name) = entry.get("name").and_then(Value::as_str) {
-        add_text(
-            &mut frequencies,
-            &mut length,
-            &mut semantics,
-            name,
-            NAME_WEIGHT,
-        );
+        slices.push(TextSlice::new(name, NAME_WEIGHT));
     }
     if let Some(title) = entry.get("title").and_then(Value::as_str) {
-        add_text(
-            &mut frequencies,
-            &mut length,
-            &mut semantics,
-            title,
-            DESCRIPTION_WEIGHT,
-        );
+        slices.push(TextSlice::new(title, DESCRIPTION_WEIGHT));
     }
     if let Some(description) = entry.get("description").and_then(Value::as_str) {
-        add_text(
-            &mut frequencies,
-            &mut length,
-            &mut semantics,
-            description,
-            DESCRIPTION_WEIGHT,
-        );
+        slices.push(TextSlice::new(description, DESCRIPTION_WEIGHT));
     }
     if let Some(schema) = entry.get("inputSchema") {
         let mut terms = Vec::new();
         collect_schema_terms(schema, &mut terms);
-        add_terms(
-            &mut frequencies,
-            &mut length,
-            &mut semantics,
-            terms,
-            SCHEMA_WEIGHT,
-        );
-    }
-    Document {
-        frequencies,
-        length,
-        semantics: SemanticVector::finalize(semantics),
-    }
-}
-
-fn add_text(
-    frequencies: &mut HashMap<String, u32>,
-    length: &mut u32,
-    semantics: &mut BTreeMap<String, u32>,
-    text: &str,
-    weight: u32,
-) {
-    add_terms(frequencies, length, semantics, tokenize(text), weight);
-}
-
-fn add_terms(
-    frequencies: &mut HashMap<String, u32>,
-    length: &mut u32,
-    semantics: &mut BTreeMap<String, u32>,
-    terms: Vec<String>,
-    weight: u32,
-) {
-    for term in terms {
-        if is_stopword(&term) {
-            continue;
+        if !terms.is_empty() {
+            slices.push(TextSlice::new(terms.join(" "), SCHEMA_WEIGHT));
         }
-        *frequencies.entry(term.clone()).or_default() += weight;
-        *length += weight;
-        add_semantic_features(semantics, &term, weight);
     }
-}
-
-/// A term's semantic signature: padded character trigrams. Short terms keep
-/// one whole-token feature so they do not vanish; CJK bigram tokens become
-/// exact-ish features instead of being re-split into meaningless pieces.
-fn add_semantic_features(counts: &mut BTreeMap<String, u32>, term: &str, weight: u32) {
-    let characters = term.chars().collect::<Vec<_>>();
-    if characters.len() < 3 {
-        *counts.entry(format!("<{term}>")).or_default() += weight;
-        return;
-    }
-    let mut padded = String::with_capacity(term.len() + 2);
-    padded.push('<');
-    padded.push_str(term);
-    padded.push('>');
-    let characters = padded.chars().collect::<Vec<_>>();
-    for window in characters.windows(3) {
-        *counts.entry(window.iter().collect()).or_default() += weight;
-    }
+    slices
 }
 
 /// Walk a declared input schema for the prose a caller might search by:
@@ -432,8 +728,11 @@ fn collect_schema_terms(value: &Value, terms: &mut Vec<String>) {
     }
 }
 
-fn query_terms(query: &str) -> Vec<String> {
-    tokenize(query)
+/// The significant terms of one text: tokenized, stopword-free, in order of
+/// appearance. Queries and documents share this exact pipeline so a term
+/// means the same thing on both sides.
+fn significant_terms(text: &str) -> Vec<String> {
+    tokenize(text)
         .into_iter()
         .filter(|term| !is_stopword(term))
         .collect()
@@ -441,6 +740,60 @@ fn query_terms(query: &str) -> Vec<String> {
 
 fn is_stopword(term: &str) -> bool {
     STOPWORDS.contains(&term)
+}
+
+/// The semantic vector of one text: padded character trigram counts over its
+/// significant terms. Shared affixes line up across inflections and scripts,
+/// which is what lets a keyword-light paraphrase still score.
+fn semantic_vector(text: &str) -> HashMap<String, u32> {
+    let mut vector: HashMap<String, u32> = HashMap::new();
+    for term in significant_terms(text) {
+        for trigram in trigrams(&term) {
+            *vector.entry(trigram).or_default() += 1;
+        }
+    }
+    vector
+}
+
+/// Padded character trigrams of one token — `#ab#` yields `#ab` and `ab#`.
+fn trigrams(token: &str) -> Vec<String> {
+    let padded: Vec<char> = std::iter::once('#')
+        .chain(token.chars())
+        .chain(std::iter::once('#'))
+        .collect();
+    padded
+        .windows(3)
+        .map(|window| window.iter().collect())
+        .collect()
+}
+
+fn vector_norm(vector: &HashMap<String, u32>) -> f64 {
+    vector
+        .values()
+        .map(|count| f64::from(*count).powi(2))
+        .sum::<f64>()
+        .sqrt()
+}
+
+fn dot_product(left: &HashMap<String, u32>, right: &HashMap<String, u32>) -> f64 {
+    let (small, large) = if left.len() <= right.len() {
+        (left, right)
+    } else {
+        (right, left)
+    };
+    small
+        .iter()
+        .map(|(term, count)| f64::from(*count) * f64::from(*large.get(term).unwrap_or(&0)))
+        .sum()
+}
+
+fn cosine(left: &HashMap<String, u32>, right: &HashMap<String, u32>) -> f64 {
+    let norms = vector_norm(left) * vector_norm(right);
+    if norms == 0.0 {
+        0.0
+    } else {
+        dot_product(left, right) / norms
+    }
 }
 
 /// Split text into lowercase retrieval terms.
@@ -523,10 +876,21 @@ fn flush_wide(run: &mut Vec<char>, tokens: &mut Vec<String>) {
     run.clear();
 }
 
+/// Keep a published score compact and deterministic across serializers
+/// without pretending to more precision than the ranking uses.
+pub(crate) fn rounded_score(score: f64) -> f64 {
+    (score * 1_000_000.0).round() / 1_000_000.0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::registry::{CallerContext, Registry};
+    use crate::{McpToolCallContext, Registration};
     use serde_json::json;
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
 
     fn tool(name: &str, description: &str) -> Value {
         json!({
@@ -718,7 +1082,7 @@ mod tests {
         let wide = tokenize("删除会话");
         assert!(wide.contains(&"删除".to_owned()));
         assert!(wide.contains(&"会话".to_owned()));
-        assert!(query_terms("the and of").is_empty());
+        assert!(significant_terms("the and of").is_empty());
     }
 
     #[test]
@@ -752,6 +1116,353 @@ mod tests {
         assert!(index.search("", 5).matches.is_empty());
         assert_eq!(ToolSearchIndex::default().len(), 0);
         assert!(ToolSearchIndex::default().is_empty());
+    }
+
+    #[test]
+    fn the_generic_index_scores_any_caller_supplied_collection() {
+        // No catalog shape anywhere: plain text slices are the whole input
+        // contract, and indexes — not names — identify the rows.
+        let documents = [
+            "fn dedupe_records removes duplicate knowledge entries",
+            "renders the quarterly invoice as a PDF",
+            "selects the most relevant context slices for a prompt",
+        ];
+        let index = TextIndex::build(&documents);
+        assert_eq!(index.len(), 3);
+        let results = index.search("pick relevant context slices", 2);
+        assert_eq!(results.matches[0].index, 2);
+        let hybrid = index.search_hybrid("pick relevant context slices", 2);
+        assert_eq!(hybrid.matches[0].index, 2);
+        assert_eq!(index.search("", 3).total, 0);
+        assert_eq!(index.search_hybrid("", 3).total, 0);
+        assert!(TextIndex::build::<&str>(&[]).is_empty());
+    }
+
+    #[test]
+    fn weighted_slices_let_one_field_outrank_another() {
+        let documents = vec![
+            vec![
+                TextSlice::new("conversation", 3),
+                TextSlice::new("list rows", 1),
+            ],
+            vec![
+                TextSlice::new("inventory", 3),
+                TextSlice::new("conversation", 1),
+            ],
+        ];
+        let index = TextIndex::build_weighted(&documents);
+        assert_eq!(index.search("conversation", 2).matches[0].index, 0);
+    }
+
+    #[test]
+    fn hybrid_search_surfaces_paraphrases_keyword_matching_misses() {
+        let documents = [
+            "utility for the deletion of conversations",
+            "unrelated inventory bookkeeping entry",
+        ];
+        let index = TextIndex::build(&documents);
+        // `delete`/`deletion` and `conversation`/`conversations` share no
+        // whole token, so pure BM25 recall is empty; only the trigram
+        // semantic layer can find the paraphrase.
+        assert_eq!(index.search("delete a conversation", 2).total, 0);
+        let hybrid = index.search_hybrid("delete a conversation", 2);
+        assert_eq!(hybrid.matches[0].index, 0);
+        assert!(hybrid.matches[0].score > 0.0);
+    }
+
+    #[test]
+    fn semantic_near_neighbors_across_languages() {
+        // The semantic layer carries no dictionary: a paraphrase is the
+        // nearest neighbor in every script it is given, on shared affixes
+        // alone — including where keyword recall is zero (en, fr) and where
+        // bigram overlap is partial (zh).
+        let cases: [(&str, &str, [&str; 2]); 3] = [
+            (
+                "en",
+                "permanently delete a conversation",
+                [
+                    "utility for the deletion of conversations",
+                    "unrelated inventory bookkeeping entry",
+                ],
+            ),
+            (
+                "fr",
+                "supprimer une conversation",
+                [
+                    "outil de suppression des conversations",
+                    "inventaire des enregistrements comptables",
+                ],
+            ),
+            (
+                "zh",
+                "删除会话与消息",
+                ["移除了全部会话记录", "发送电子邮件给收件人"],
+            ),
+        ];
+        for (language, query, documents) in cases {
+            let index = TextIndex::build(&documents);
+            let hybrid = index.search_hybrid(query, 2);
+            assert_eq!(
+                hybrid.matches[0].index, 0,
+                "{language}: the paraphrase must be the nearest semantic neighbor"
+            );
+            assert!(
+                semantic_similarity(query, documents[0]) > semantic_similarity(query, documents[1]),
+                "{language}: the near-neighbor pair must outscore the unrelated document"
+            );
+            assert!(
+                index.similarity(0, 1).unwrap() < index.similarity(0, 0).unwrap(),
+                "{language}: self-similarity must dominate the unrelated pair"
+            );
+        }
+    }
+
+    #[test]
+    fn pairwise_similarity_detects_near_duplicates() {
+        let documents = [
+            "delete a conversation and all of its messages",
+            "delete a conversation with every message it holds",
+            "upload a file to remote object storage",
+        ];
+        let index = TextIndex::build(&documents);
+        let near_duplicate = index.similarity(0, 1).unwrap();
+        let unrelated = index.similarity(0, 2).unwrap();
+        assert!(near_duplicate > unrelated);
+        assert!(near_duplicate > 0.3, "a real paraphrase must score clearly");
+        assert!((index.similarity(0, 0).unwrap() - 1.0).abs() < 1e-9);
+        assert_eq!(index.similarity(0, 1), index.similarity(1, 0));
+        assert_eq!(index.similarity(0, documents.len()), None);
+        // The free-text form agrees with the indexed one on the same pair.
+        let free = semantic_similarity(documents[0], documents[1]);
+        assert!((free - near_duplicate).abs() < 1e-9);
+        assert_eq!(semantic_similarity("", "anything"), 0.0);
+    }
+
+    fn retrieval_registry() -> Registry {
+        Registry::new(vec![
+            retrieval_registration("retrieval", "1.0.0", vec!["host-caller".to_owned()]).unwrap(),
+        ])
+        .unwrap()
+    }
+
+    fn caller(provider_id: &str, authenticated: bool) -> CallerContext {
+        CallerContext {
+            provider_id: provider_id.to_owned(),
+            attributes: BTreeMap::new(),
+            authenticated,
+        }
+    }
+
+    fn call(
+        registry: &Registry,
+        caller: &CallerContext,
+        tool: &str,
+        arguments: Value,
+    ) -> std::result::Result<Value, McpApplicationError> {
+        registry.call_tool(
+            McpToolCallContext {
+                caller,
+                cancelled: Arc::new(AtomicBool::new(false)),
+            },
+            tool,
+            &arguments.as_object().cloned().unwrap_or_default(),
+        )
+    }
+
+    #[test]
+    fn text_search_tool_ranks_a_caller_supplied_collection() {
+        let registry = retrieval_registry();
+        let admitted = caller("host-caller", true);
+        // String slices and {"text": ...} objects mix in one collection.
+        let result = call(
+            &registry,
+            &admitted,
+            TEXT_SEARCH_TOOL,
+            json!({
+                "documents": [
+                    {"text": "knowledge note about conversation retention policy"},
+                    "code fragment that deduplicates conversation entries",
+                    "invoice rendering pipeline notes",
+                ],
+                "query": "conversation deduplication",
+                "limit": 2,
+                "mode": "hybrid",
+            }),
+        )
+        .unwrap();
+        assert_eq!(result["mode"], "hybrid");
+        assert!(result["total"].as_u64().unwrap() >= 1);
+        let first = result["matches"][0]["index"].as_u64().unwrap();
+        assert!(first <= 1, "a conversation entry must win the ranking");
+        assert!(result["matches"][0]["score"].as_f64().unwrap() > 0.0);
+        // The keyword mode is honest about zero recall on a paraphrase.
+        let keyword = call(
+            &registry,
+            &admitted,
+            TEXT_SEARCH_TOOL,
+            json!({
+                "documents": ["utility for the deletion of conversations"],
+                "query": "delete a conversation",
+                "mode": "keyword",
+            }),
+        )
+        .unwrap();
+        assert_eq!(keyword["total"], 0);
+        let hybrid = call(
+            &registry,
+            &admitted,
+            TEXT_SEARCH_TOOL,
+            json!({
+                "documents": ["utility for the deletion of conversations"],
+                "query": "delete a conversation",
+            }),
+        )
+        .unwrap();
+        assert_eq!(hybrid["total"], 1);
+        assert_eq!(hybrid["matches"][0]["index"], 0);
+    }
+
+    #[test]
+    fn text_similarity_tool_scores_pairs_for_deduplication() {
+        let registry = retrieval_registry();
+        let admitted = caller("host-caller", true);
+        let result = call(
+            &registry,
+            &admitted,
+            TEXT_SIMILARITY_TOOL,
+            json!({
+                "documents": [
+                    "delete a conversation and all of its messages",
+                    "delete a conversation with every message it holds",
+                    "upload a file to remote object storage",
+                ],
+            }),
+        )
+        .unwrap();
+        assert_eq!(result["total"], 3);
+        let top = &result["pairs"][0];
+        assert_eq!(top["left"], 0);
+        assert_eq!(top["right"], 1);
+        // Single-pair mode scores two free texts without a collection.
+        let pair = call(
+            &registry,
+            &admitted,
+            TEXT_SIMILARITY_TOOL,
+            json!({
+                "left": "delete a conversation",
+                "right": "deletion of conversations",
+            }),
+        )
+        .unwrap();
+        assert!(pair["score"].as_f64().unwrap() > 0.3);
+        let unrelated = call(
+            &registry,
+            &admitted,
+            TEXT_SIMILARITY_TOOL,
+            json!({
+                "left": "delete a conversation",
+                "right": "upload object storage",
+            }),
+        )
+        .unwrap();
+        assert!(unrelated["score"].as_f64().unwrap() < pair["score"].as_f64().unwrap());
+    }
+
+    #[test]
+    fn retrieval_tools_fail_closed_on_malformed_collections() {
+        let registry = retrieval_registry();
+        let admitted = caller("host-caller", true);
+        // Schema-declared bounds refuse before the handler runs.
+        let oversized: Vec<Value> = (0..MAX_RETRIEVAL_DOCUMENTS + 1)
+            .map(|index| json!(format!("slice {index}")))
+            .collect();
+        let too_many = json!({"documents": oversized, "query": "slice"});
+        assert!(!registry.validate_tool_arguments(TEXT_SEARCH_TOOL, too_many.as_object().unwrap()));
+        let no_query = json!({"documents": ["slice"]});
+        assert!(!registry.validate_tool_arguments(TEXT_SEARCH_TOOL, no_query.as_object().unwrap()));
+        let bad_limit = json!({"documents": ["slice"], "query": "q", "limit": 0});
+        assert!(
+            !registry.validate_tool_arguments(TEXT_SEARCH_TOOL, bad_limit.as_object().unwrap())
+        );
+        let bad_mode = json!({"documents": ["slice"], "query": "q", "mode": "fuzzy"});
+        assert!(!registry.validate_tool_arguments(TEXT_SEARCH_TOOL, bad_mode.as_object().unwrap()));
+        let too_many_pairs: Vec<Value> = (0..MAX_SIMILARITY_DOCUMENTS + 1)
+            .map(|index| json!(format!("slice {index}")))
+            .collect();
+        assert!(!registry.validate_tool_arguments(
+            TEXT_SIMILARITY_TOOL,
+            json!({"documents": too_many_pairs}).as_object().unwrap(),
+        ));
+        // Handler-level shape and byte bounds fail closed as structured
+        // errors, never as partial answers.
+        for arguments in [
+            json!({"documents": [42], "query": "q"}),
+            json!({"documents": [{"title": "no text field"}], "query": "q"}),
+            json!({
+                "documents": ["x".repeat(MAX_RETRIEVAL_DOCUMENT_BYTES + 1)],
+                "query": "q",
+            }),
+            json!({"documents": [{"text": "x".repeat(MAX_RETRIEVAL_DOCUMENT_BYTES + 1)}], "query": "q"}),
+        ] {
+            let error = call(&registry, &admitted, TEXT_SEARCH_TOOL, arguments).unwrap_err();
+            assert_eq!(error.code, "flr_retrieval_arguments_invalid");
+            assert!(!error.request_may_have_executed);
+        }
+        // Similarity needs either a left/right pair or at least two slices.
+        for arguments in [
+            json!({}),
+            json!({"left": "only one side"}),
+            json!({"documents": ["a single slice"]}),
+        ] {
+            let error = call(&registry, &admitted, TEXT_SIMILARITY_TOOL, arguments).unwrap_err();
+            assert_eq!(error.code, "flr_retrieval_arguments_invalid");
+        }
+    }
+
+    #[test]
+    fn retrieval_tools_respect_the_owning_allowlist() {
+        let registry = retrieval_registry();
+        let arguments = json!({"documents": ["a slice"], "query": "slice"});
+        // An unadmitted caller — even authenticated and even holding some
+        // other registration's token — never reaches the handler.
+        let stranger = caller("stranger", true);
+        let error = call(&registry, &stranger, TEXT_SEARCH_TOOL, arguments.clone()).unwrap_err();
+        assert_eq!(error.code, "remote_operation_not_allowed");
+        // The admission verdict is not a claim the caller can make.
+        let forged = caller("host-caller", false);
+        let error = call(&registry, &forged, TEXT_SEARCH_TOOL, arguments).unwrap_err();
+        assert_eq!(error.code, "remote_operation_not_allowed");
+    }
+
+    #[test]
+    fn a_same_named_retrieval_tool_collides_at_startup() {
+        let collision = Registry::new(vec![
+            retrieval_registration("retrieval", "1.0.0", vec!["host-caller".to_owned()]).unwrap(),
+            Registration::new(
+                "other",
+                "1.0.0",
+                vec![
+                    ToolSpec::declared(
+                        TEXT_SEARCH_TOOL,
+                        None,
+                        json!({
+                            "type": "object",
+                            "additionalProperties": false,
+                            "properties": {},
+                            "required": [],
+                        }),
+                        false,
+                        false,
+                    )
+                    .unwrap(),
+                ],
+                vec!["host-caller".to_owned()],
+                InProcessBackend::new(|_| Ok(json!({}))),
+            )
+            .unwrap(),
+        ]);
+        let error = collision.err().expect("duplicate tool names fail startup");
+        assert_eq!(error.to_string(), "flr_tool_name_collision");
     }
 
     #[test]

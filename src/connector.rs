@@ -8,21 +8,31 @@
 
 use crate::application::{COMPATIBLE_PROTOCOL_REVISIONS, MAX_MCP_FRAME_BYTES, PROTOCOL_REVISION};
 use crate::transport::{
-    ConnectorDiscoveryError, connector_close_session, connector_exchange, load_connector_discovery,
-    published_callers,
+    ConnectorDiscoveryError, ConnectorExchangeError, connector_close_session, connector_exchange,
+    load_connector_discovery, published_callers,
 };
 use crate::{
     McpMessage, McpServerDefinition, McpStdioFrame, encode_http_body, encode_stdio_line,
     read_stdio_frame,
 };
+use notify::{RecursiveMode, Watcher};
 use std::env;
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
+/// The in-flight bound on dispatched frames. Ordinary work holds at most
+/// this minus the control reservation; control traffic holds the bound on
+/// its own counter, so cancellation always has room while ordinary calls
+/// saturate.
 const MAX_IN_FLIGHT_FRAMES: usize = 32;
+
+/// The ordinary-work headroom surrendered to the control path: a burst of
+/// ordinary calls can never occupy the slots cancellations ride.
+const RESERVED_CONTROL_FRAMES: usize = 8;
 
 /// Stdout carries protocol frames only, so every startup refusal is reported
 /// on stderr. Without one the client sees a bare transport-level connection
@@ -127,6 +137,8 @@ fn run(args: &[String]) -> Result<(), ()> {
             return Err(());
         }
     };
+    let cache = Arc::new(DiscoveryCache::new(&provider, discovery.clone()));
+    let in_flight = Arc::new(InFlight::default());
     let stdin = io::stdin();
     let mut reader = stdin.lock();
     let writer = Arc::new(Mutex::new(io::stdout()));
@@ -165,8 +177,9 @@ fn run(args: &[String]) -> Result<(), ()> {
             };
             // A service reload replaces only endpoint sessions. Renew the
             // handshake on the next frame; never replay a tool call whose
-            // effect is uncertain.
-            let current = match load_connector_discovery(&provider) {
+            // effect is uncertain. The verified snapshot is reused until the
+            // watcher — or a refused peer proof — dirties it.
+            let current = match cache.get() {
                 Ok(current) => current,
                 Err(_) => {
                     module_unavailable(&message, &writer, &discovery, false)?;
@@ -202,7 +215,7 @@ fn run(args: &[String]) -> Result<(), ()> {
             let live_id = match live_id {
                 Some(id) => Some(id),
                 None if has_initialize && initialize_protocol_revision(&message).is_none() => {
-                    match heal_session(&session, None, &discovery, &definition) {
+                    match heal_session(&session, None, &discovery, &definition, &cache) {
                         Some(id) => Some(id),
                         None => {
                             module_unavailable(&message, &writer, &discovery, false)?;
@@ -213,34 +226,49 @@ fn run(args: &[String]) -> Result<(), ()> {
                 None => None,
             };
             if let Some(session_id) = live_id {
-                if workers.len() >= MAX_IN_FLIGHT_FRAMES {
-                    return Err(());
-                }
+                // Admission is the actual in-flight count after the frame is
+                // fully read. A full connector refuses this frame with an
+                // explicit same-id error and keeps reading — it never closes
+                // and loses the frames behind it. Control traffic keeps its
+                // reserved capacity: a cancellation is always admitted.
+                let control = control_frame(&message, &discovery);
+                let Some(permit) = in_flight.acquire(control) else {
+                    overloaded(&message, &writer)?;
+                    continue;
+                };
                 let discovery = discovery.clone();
                 let definition = definition.clone();
                 let writer = Arc::clone(&writer);
                 let session = Arc::clone(&session);
+                let cache = Arc::clone(&cache);
                 workers.push(thread::spawn(move || {
+                    let _permit = permit;
                     forward(
-                        &discovery,
+                        &ForwardEnv {
+                            discovery: &discovery,
+                            definition: &definition,
+                            writer: &writer,
+                            session: &session,
+                            cache: &cache,
+                        },
                         Some(&session_id),
                         &revision,
-                        &definition,
                         message,
-                        &writer,
-                        &session,
                     )
                     .map(|_| ())
                 }));
             } else {
                 let returned_session = forward(
-                    &discovery,
+                    &ForwardEnv {
+                        discovery: &discovery,
+                        definition: &definition,
+                        writer: &writer,
+                        session: &session,
+                        cache: &cache,
+                    },
                     None,
                     &revision,
-                    &definition,
                     message,
-                    &writer,
-                    &session,
                 )?;
                 session.lock().map_err(|_| ())?.id = returned_session;
             }
@@ -280,14 +308,192 @@ struct ConnectorSession {
     protocol_revision: String,
 }
 
-/// Whether a session-bound exchange proves the session is gone: the server
-/// refused it outright (404 — the only POST response issued for an unknown
-/// session), or it answered success without echoing the session id the
-/// connector sent. Other refusals (400/415/503) are request failures, not
-/// session loss; a sessionless exchange has nothing to lose.
-fn session_gone(status: u16, session_id: Option<&str>, returned: Option<&str>) -> bool {
-    session_id.is_some()
-        && (status == 404 || (matches!(status, 200 | 202) && returned != session_id))
+/// The connector's validated discovery snapshot plus the filesystem watcher
+/// that invalidates it. Each frame used to re-read, re-check and re-parse
+/// the document serially on the read thread; now a frame reuses the
+/// verified snapshot until an observed change — replacement, removal,
+/// metadata or permission shifts — or a watcher error marks it dirty and
+/// the next frame re-reads under the original rules. A refused peer proof
+/// dirties it too, so a sensitive snapshot is never reused across the
+/// generation it failed against.
+struct DiscoveryCache {
+    provider: String,
+    dirty: Arc<AtomicBool>,
+    snapshot: Mutex<Option<crate::transport::ConnectorDiscovery>>,
+    _watcher: Option<notify::RecommendedWatcher>,
+}
+
+impl DiscoveryCache {
+    fn new(provider: &str, initial: crate::transport::ConnectorDiscovery) -> Self {
+        let dirty = Arc::new(AtomicBool::new(false));
+        let watcher = crate::transport::discovery_path_read_only()
+            .ok()
+            .and_then(|path| watch_discovery(&path, Arc::clone(&dirty)));
+        // Without a live watcher nothing can invalidate the snapshot, so it
+        // stays permanently dirty: every frame re-reads, exactly the
+        // behavior this cache replaces.
+        if watcher.is_none() {
+            dirty.store(true, Ordering::Release);
+        }
+        Self {
+            provider: provider.to_owned(),
+            dirty,
+            snapshot: Mutex::new(Some(initial)),
+            _watcher: watcher,
+        }
+    }
+
+    /// The current verified snapshot: clean entries are reused, a dirty one
+    /// is re-read under the original admission rules before it is trusted.
+    fn get(&self) -> Result<crate::transport::ConnectorDiscovery, ConnectorDiscoveryError> {
+        {
+            let snapshot = self
+                .snapshot
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            if !self.dirty.load(Ordering::Acquire)
+                && let Some(current) = snapshot.as_ref()
+            {
+                return Ok(current.clone());
+            }
+        }
+        // Clear first: an event landing mid-read re-dirties the cache
+        // instead of being lost inside it.
+        self.dirty.store(false, Ordering::Release);
+        let fresh = load_connector_discovery(&self.provider)?;
+        *self
+            .snapshot
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = Some(fresh.clone());
+        Ok(fresh)
+    }
+
+    /// Force the next frame to re-read: refused peer proofs and watcher
+    /// errors both route here, so a stale generation cannot be reused.
+    fn invalidate(&self) {
+        self.dirty.store(true, Ordering::Release);
+    }
+}
+
+/// Watch the discovery directory for the events that invalidate the cached
+/// document — replacement, removal, metadata changes — and for watcher
+/// errors, which resync the same way. Every event dirties the snapshot:
+/// over-invalidation costs one re-read, under-invalidation could pin a dead
+/// generation. Watching the parent directory rather than the file keeps the
+/// watch alive across the atomic rename the publisher uses.
+fn watch_discovery(path: &Path, dirty: Arc<AtomicBool>) -> Option<notify::RecommendedWatcher> {
+    let mut watcher = notify::recommended_watcher(move |_| {
+        dirty.store(true, Ordering::Release);
+    })
+    .ok()?;
+    watcher
+        .watch(path.parent()?, RecursiveMode::NonRecursive)
+        .ok()?;
+    Some(watcher)
+}
+
+/// The actual in-flight dispatch count, split so the control path keeps
+/// reserved capacity. Admission is decided synchronously after a frame is
+/// fully read — never by a window or a timer — so a burst can never close
+/// the connector while it still has work.
+#[derive(Default)]
+struct InFlight {
+    ordinary: AtomicUsize,
+    control: AtomicUsize,
+}
+
+impl InFlight {
+    /// Take a slot for a fully read frame, or refuse. Ordinary frames bound
+    /// at `MAX_IN_FLIGHT_FRAMES - RESERVED_CONTROL_FRAMES`; control frames
+    /// — cancellation and the published control-channel tools — bound at
+    /// the full figure, so saturated ordinary work can never shed them.
+    fn acquire(self: &Arc<Self>, control: bool) -> Option<InFlightPermit> {
+        let (counter, limit) = if control {
+            (&self.control, MAX_IN_FLIGHT_FRAMES)
+        } else {
+            (
+                &self.ordinary,
+                MAX_IN_FLIGHT_FRAMES - RESERVED_CONTROL_FRAMES,
+            )
+        };
+        counter
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+                (count < limit).then_some(count + 1)
+            })
+            .ok()
+            .map(|_| InFlightPermit {
+                in_flight: Arc::clone(self),
+                control,
+            })
+    }
+}
+
+/// One admitted frame's slot, released when the worker settles — the count
+/// always reflects work actually in flight.
+struct InFlightPermit {
+    in_flight: Arc<InFlight>,
+    control: bool,
+}
+
+impl Drop for InFlightPermit {
+    fn drop(&mut self) {
+        let counter = if self.control {
+            &self.in_flight.control
+        } else {
+            &self.in_flight.ordinary
+        };
+        counter.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Whether a frame rides the reserved control path: every notification —
+/// cancellation above all — and calls to the control-channel tools the
+/// published discovery names.
+fn control_frame(message: &McpMessage, discovery: &crate::transport::ConnectorDiscovery) -> bool {
+    match message {
+        McpMessage::Notification { .. } => true,
+        McpMessage::Request { method, params, .. } => {
+            method == "tools/call"
+                && params
+                    .as_ref()
+                    .and_then(|params| params.get("name"))
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|name| discovery.control_tools.iter().any(|tool| tool == name))
+        }
+        McpMessage::Response { .. } => false,
+    }
+}
+
+/// What a session-bound exchange proved about the session it rode.
+/// `Refused` is the service's own pre-dispatch answer — a 404 means it
+/// looked the id up, found nothing, and never dispatched the request, so
+/// the call provably did not execute. `Ambiguous` is an answer that
+/// arrived but did not confirm the session it claims to have served: the
+/// request may have been dispatched before the malformed answer left.
+/// Other refusals (400/415/503) are request failures, not session loss; a
+/// sessionless exchange has nothing to lose.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SessionVerdict {
+    Live,
+    Refused,
+    Ambiguous,
+}
+
+fn session_verdict(
+    status: u16,
+    session_id: Option<&str>,
+    returned: Option<&str>,
+) -> SessionVerdict {
+    let Some(session_id) = session_id else {
+        return SessionVerdict::Live;
+    };
+    if status == 404 {
+        return SessionVerdict::Refused;
+    }
+    if matches!(status, 200 | 202) && returned != Some(session_id) {
+        return SessionVerdict::Ambiguous;
+    }
+    SessionVerdict::Live
 }
 
 /// Whether this frame is a call to an effect-bearing tool — decided against
@@ -315,6 +521,7 @@ fn heal_session(
     dead_id: Option<&str>,
     discovery: &crate::transport::ConnectorDiscovery,
     definition: &McpServerDefinition,
+    cache: &DiscoveryCache,
 ) -> Option<String> {
     let mut guard = session.lock().ok()?;
     if let Some(id) = guard.id.as_ref().filter(|id| Some(id.as_str()) != dead_id) {
@@ -327,6 +534,9 @@ fn heal_session(
     let Ok((200, Some(minted), response)) =
         connector_exchange(discovery, None, &protocol_revision, &body, definition)
     else {
+        // The healing exchange failed too: if the peer proof refused, the
+        // snapshot behind it is stale — resync before the next frame.
+        cache.invalidate();
         return None;
     };
     if let Ok(response) = crate::decode_http_body(&response, definition.max_message_bytes)
@@ -341,15 +551,29 @@ fn heal_session(
     Some(minted)
 }
 
+/// The shared connector state one forwarded frame needs beside its own
+/// session binding: the verified discovery snapshot, the negotiated wire
+/// definition, the serialized writer, the healable session and the cache
+/// that resyncs discovery after a refused exchange.
+struct ForwardEnv<'a, W: Write> {
+    discovery: &'a crate::transport::ConnectorDiscovery,
+    definition: &'a McpServerDefinition,
+    writer: &'a Mutex<W>,
+    session: &'a Mutex<ConnectorSession>,
+    cache: &'a DiscoveryCache,
+}
+
 fn forward<W: Write>(
-    discovery: &crate::transport::ConnectorDiscovery,
+    env: &ForwardEnv<'_, W>,
     session_id: Option<&str>,
     protocol_revision: &str,
-    definition: &McpServerDefinition,
     message: McpMessage,
-    writer: &Mutex<W>,
-    session: &Mutex<ConnectorSession>,
 ) -> Result<Option<String>, ()> {
+    let discovery = env.discovery;
+    let definition = env.definition;
+    let writer = env.writer;
+    let session = env.session;
+    let cache = env.cache;
     let body = encode_http_body(&message, definition.max_message_bytes).map_err(|_| ())?;
     let mut attempt_session = session_id.map(str::to_owned);
     // A reaped session buys this frame exactly one retry on the healed
@@ -364,35 +588,80 @@ fn forward<W: Write>(
             definition,
         ) {
             Ok(response) => response,
-            Err(_) => {
-                module_unavailable(&message, writer, discovery, true)?;
+            Err(error) => {
+                // Every refused exchange resyncs discovery: a proof failure
+                // means the snapshot named the wrong generation, and a
+                // refused connection is the same signal an observer error
+                // would have been. `StalePeer` sent nothing at all, so its
+                // verdict is the clearly-not-executed one; anything after
+                // the request may have left is ambiguous.
+                cache.invalidate();
+                let uncertain = error != ConnectorExchangeError::StalePeer;
+                module_unavailable(&message, writer, discovery, uncertain)?;
                 return Ok(attempt_session);
             }
         };
-        if session_gone(
+        match session_verdict(
             status,
             attempt_session.as_deref(),
             returned_session.as_deref(),
         ) {
-            // The service reaped the session the connector still held. Mint
-            // a replacement by replaying the stored initialize, then settle
-            // this frame: an effect call is never resent (the no-replay
-            // rule), so its lost answer is reported outcome-unknown; any
-            // other frame is retried once on the healed session.
-            let healed = heal_session(session, attempt_session.as_deref(), discovery, definition);
-            if effect_call(&message, discovery) {
-                module_unavailable(&message, writer, discovery, true)?;
-                return Ok(healed);
-            }
-            match healed {
-                Some(healed_id) if !retried => {
-                    retried = true;
-                    attempt_session = Some(healed_id);
-                    continue;
-                }
-                _ => {
+            SessionVerdict::Live => {}
+            SessionVerdict::Refused => {
+                // The service refused before dispatch: the call provably
+                // never executed. Heal the session for later frames, then
+                // settle this one — an effect call is still never resent
+                // automatically, but its verdict is the explicit
+                // not-executed, retryable one rather than a reconcile.
+                let healed = heal_session(
+                    session,
+                    attempt_session.as_deref(),
+                    discovery,
+                    definition,
+                    cache,
+                );
+                if effect_call(&message, discovery) {
                     module_unavailable(&message, writer, discovery, false)?;
                     return Ok(healed);
+                }
+                match healed {
+                    Some(healed_id) if !retried => {
+                        retried = true;
+                        attempt_session = Some(healed_id);
+                        continue;
+                    }
+                    _ => {
+                        module_unavailable(&message, writer, discovery, false)?;
+                        return Ok(healed);
+                    }
+                }
+            }
+            SessionVerdict::Ambiguous => {
+                // The answer arrived without confirming the session: the
+                // request may have been dispatched. Heal for later frames;
+                // an effect call's outcome is then unknown and non-retryable
+                // — never resent.
+                let healed = heal_session(
+                    session,
+                    attempt_session.as_deref(),
+                    discovery,
+                    definition,
+                    cache,
+                );
+                if effect_call(&message, discovery) {
+                    module_unavailable(&message, writer, discovery, true)?;
+                    return Ok(healed);
+                }
+                match healed {
+                    Some(healed_id) if !retried => {
+                        retried = true;
+                        attempt_session = Some(healed_id);
+                        continue;
+                    }
+                    _ => {
+                        module_unavailable(&message, writer, discovery, false)?;
+                        return Ok(healed);
+                    }
                 }
             }
         }
@@ -439,6 +708,32 @@ fn forward<W: Write>(
     }
 }
 
+/// The bounded-admission refusal: the connector is saturated, the request
+/// provably never left, so the same request id gets an explicit retryable
+/// error and the reader keeps consuming frames.
+fn overloaded<W: Write>(message: &McpMessage, writer: &Mutex<W>) -> Result<(), ()> {
+    let McpMessage::Request { id, .. } = message else {
+        return Ok(());
+    };
+    let response = McpMessage::error(
+        Some(id.clone()),
+        -32000,
+        "MCP connector overloaded",
+        Some(serde_json::json!({
+            "reasonCode": "mcp_overloaded",
+            "requestMayHaveExecuted": false,
+            "retryable": true,
+            "recovery": "retry_after_recovery",
+        })),
+    )
+    .map_err(|_| ())?;
+    let mut writer = writer.lock().map_err(|_| ())?;
+    writer
+        .write_all(&encode_stdio_line(&response, MAX_MCP_FRAME_BYTES).map_err(|_| ())?)
+        .map_err(|_| ())?;
+    writer.flush().map_err(|_| ())
+}
+
 /// A call to an effect-bearing tool whose request already left the connector
 /// has an uncertain outcome — it may have executed. The response marks it
 /// `mcp_outcome_unknown` and forbids replay; every other failure is a plain
@@ -447,12 +742,12 @@ fn module_unavailable<W: Write>(
     message: &McpMessage,
     writer: &Mutex<W>,
     discovery: &crate::transport::ConnectorDiscovery,
-    sent: bool,
+    may_have_executed: bool,
 ) -> Result<(), ()> {
     let McpMessage::Request { id, .. } = message else {
         return Ok(());
     };
-    let uncertain = sent && effect_call(message, discovery);
+    let uncertain = may_have_executed && effect_call(message, discovery);
     let response = McpMessage::error(
         Some(id.clone()),
         -32000,
@@ -679,17 +974,30 @@ mod tests {
     }
 
     #[test]
-    fn the_session_gone_predicate_needs_a_bound_session() {
-        // Only a session-bound exchange can lose a session: 404 is the
-        // server's only POST answer for an unknown id, and a successful
-        // answer must echo the session it served.
-        assert!(session_gone(404, Some("s"), None));
-        assert!(session_gone(200, Some("s"), None));
-        assert!(session_gone(202, Some("s"), Some("other")));
-        assert!(!session_gone(200, Some("s"), Some("s")));
-        assert!(!session_gone(400, Some("s"), None));
-        assert!(!session_gone(503, Some("s"), None));
-        assert!(!session_gone(404, None, None));
+    fn the_session_verdict_splits_refused_from_ambiguous() {
+        // Only a session-bound exchange can lose a session. A 404 is the
+        // server's pre-dispatch refusal — provably not executed — while a
+        // successful answer that does not echo the bound session is merely
+        // ambiguous. Other refusals are request failures, not session loss.
+        assert_eq!(
+            session_verdict(404, Some("s"), None),
+            SessionVerdict::Refused
+        );
+        assert_eq!(
+            session_verdict(200, Some("s"), None),
+            SessionVerdict::Ambiguous
+        );
+        assert_eq!(
+            session_verdict(202, Some("s"), Some("other")),
+            SessionVerdict::Ambiguous
+        );
+        assert_eq!(
+            session_verdict(200, Some("s"), Some("s")),
+            SessionVerdict::Live
+        );
+        assert_eq!(session_verdict(400, Some("s"), None), SessionVerdict::Live);
+        assert_eq!(session_verdict(503, Some("s"), None), SessionVerdict::Live);
+        assert_eq!(session_verdict(404, None, None), SessionVerdict::Live);
     }
 
     /// One caller, one ordinary tool and one effect tool, over a real
@@ -755,10 +1063,10 @@ mod tests {
 
     /// The blocking-finding proof: a session reaped for idleness does not
     /// kill the connector — a session-bound frame on the dead id is healed
-    /// and retried once, transparently, while an effect call is reported
-    /// outcome-unknown and never resent.
+    /// and retried once, transparently, while an effect call is reported as
+    /// clearly not executed and never resent.
     #[test]
-    fn a_reaped_session_heals_and_effect_calls_stay_uncertain() {
+    fn a_reaped_session_heals_and_refused_effect_calls_report_not_executed() {
         let _serial = crate::private_state::STATE_ROOT_TEST_LOCK
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
@@ -769,6 +1077,7 @@ mod tests {
         let calls = Arc::new(AtomicUsize::new(0));
         let (service, definition) = fixture_service(Arc::clone(&calls));
         let discovery = load_connector_discovery("fixture").unwrap();
+        let cache = DiscoveryCache::new("fixture", discovery.clone());
         let writer = Mutex::new(Vec::<u8>::new());
         let session = Mutex::new(ConnectorSession {
             id: None,
@@ -776,39 +1085,36 @@ mod tests {
             protocol_revision: PROTOCOL_REVISION.to_owned(),
         });
 
+        let env = ForwardEnv {
+            discovery: &discovery,
+            definition: &definition,
+            writer: &writer,
+            session: &session,
+            cache: &cache,
+        };
         // The client's handshake mints the session — run()'s bookkeeping,
         // driven directly here.
-        let minted = forward(
-            &discovery,
-            None,
-            PROTOCOL_REVISION,
-            &definition,
-            initialize(),
-            &writer,
-            &session,
-        )
-        .unwrap()
-        .expect("initialize mints a session");
+        let minted = forward(&env, None, PROTOCOL_REVISION, initialize())
+            .unwrap()
+            .expect("initialize mints a session");
         session.lock().unwrap().id = Some(minted.clone());
         writer.lock().unwrap().clear();
 
         // Idle past the TTL: the next table access reaps the row. A plain
         // frame on the dead id is healed and retried once — the caller sees
         // the answer, never an error.
-        // The TTL must outlast the heal handshake's round trip on a slow
-        // debug-build runner, or the replacement session is reaped before
-        // the retried frame reaches it. The sleep still exceeds the TTL, so
-        // the row is genuinely idle when the next frame arrives.
+        // The TTL must stay comfortably above the heal handshake + retried
+        // frame round-trip, or the freshly minted session is itself reaped
+        // mid-heal on a slow debug runner — the frame then settles as
+        // module-unavailable and the proof cannot run. The margin is the
+        // test's own slack, not a product deadline.
         service.set_session_idle_ttl(Duration::from_millis(200));
         thread::sleep(Duration::from_millis(300));
         forward(
-            &discovery,
+            &env,
             Some(&minted),
             PROTOCOL_REVISION,
-            &definition,
             McpMessage::request(2_i64, "tools/list", Some(Map::new())).unwrap(),
-            &writer,
-            &session,
         )
         .unwrap();
         let healed = session.lock().unwrap().id.clone().unwrap();
@@ -820,37 +1126,35 @@ mod tests {
 
         // The healed session serves effect calls normally while live.
         forward(
-            &discovery,
+            &env,
             Some(&healed),
             PROTOCOL_REVISION,
-            &definition,
             tool_call(3, "fixture_effect"),
-            &writer,
-            &session,
         )
         .unwrap();
         assert_eq!(calls.load(Ordering::Acquire), 1);
         writer.lock().unwrap().clear();
 
-        // Expired again: an effect call meets the dead id. The session is
-        // still healed for the next frame, but the call itself is never
-        // resent — it is reported outcome-unknown.
+        // Expired again: an effect call meets the dead id. The service's
+        // 404 is a pre-dispatch refusal — the call provably never ran, so
+        // it is reported clearly not executed and retryable (the caller may
+        // re-present it), while the connector still never resends it.
         thread::sleep(Duration::from_millis(300));
         forward(
-            &discovery,
+            &env,
             Some(&healed),
             PROTOCOL_REVISION,
-            &definition,
             tool_call(4, "fixture_effect"),
-            &writer,
-            &session,
         )
         .unwrap();
         let lost = written(&writer);
         assert_eq!(lost["id"], 4);
-        assert_eq!(lost["error"]["data"]["reasonCode"], "mcp_outcome_unknown");
-        assert_eq!(lost["error"]["data"]["requestMayHaveExecuted"], true);
-        assert_eq!(lost["error"]["data"]["retryable"], false);
+        assert_eq!(
+            lost["error"]["data"]["reasonCode"],
+            "mcp_module_unavailable"
+        );
+        assert_eq!(lost["error"]["data"]["requestMayHaveExecuted"], false);
+        assert_eq!(lost["error"]["data"]["retryable"], true);
         assert_eq!(
             calls.load(Ordering::Acquire),
             1,

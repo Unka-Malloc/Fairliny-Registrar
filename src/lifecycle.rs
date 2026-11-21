@@ -185,8 +185,11 @@ fn start(config: &Path) -> Result<Value> {
     }
 }
 fn stop() -> Result<Value> {
+    // Direct connection only: the control token is a credential, so no
+    // environment proxy may ever carry this exchange.
     let agent = ureq::AgentBuilder::new()
         .redirects(0)
+        .try_proxy_from_env(false)
         .timeout_connect(Duration::from_secs(2))
         .build();
     let document = loop {
@@ -204,6 +207,19 @@ fn stop() -> Result<Value> {
             .endpoint
             .strip_suffix("/mcp")
             .ok_or_else(|| anyhow!("mcp_state_invalid"))?;
+        // Prove the generation before the control token crosses: a peer
+        // that inherited the abandoned port answers nothing or answers
+        // wrong, and must never see the credential. A proof refusal is
+        // resynced through the same lease/stale rules as a transport
+        // failure — the token only goes to a peer that answered.
+        if !transport::prove_service_generation(&agent, &document.endpoint, &document.peer_key) {
+            if !service_lease_held() {
+                clean_stale_generation(&document.generation);
+                return Ok(status());
+            }
+            thread::sleep(Duration::from_millis(25));
+            continue;
+        }
         match agent
             .post(&format!("{endpoint}/control/stop"))
             .set(
@@ -260,9 +276,9 @@ pub fn serve(config: &Path) -> Result<Value> {
         .try_lock_exclusive()
         .map_err(|_| anyhow!("mcp_service_already_running"))?;
     let service = HttpService::start(application, definition, context_fields)?;
-    while !service.stopped() && service.healthy() {
-        thread::sleep(Duration::from_millis(50));
-    }
+    // Park until the generation's own signal: a control-stop request or the
+    // listener thread ending. No poll loop — the signals fire exactly once.
+    service.wait_exit();
     drop(service);
     drop(lease);
     Ok(json!({"service":"flr","state":"stopped"}))
