@@ -795,8 +795,12 @@ mod tests {
         // Idle past the TTL: the next table access reaps the row. A plain
         // frame on the dead id is healed and retried once — the caller sees
         // the answer, never an error.
-        service.set_session_idle_ttl(Duration::from_millis(20));
-        thread::sleep(Duration::from_millis(80));
+        // The TTL must outlast the heal handshake's round trip on a slow
+        // debug-build runner, or the replacement session is reaped before
+        // the retried frame reaches it. The sleep still exceeds the TTL, so
+        // the row is genuinely idle when the next frame arrives.
+        service.set_session_idle_ttl(Duration::from_millis(200));
+        thread::sleep(Duration::from_millis(300));
         forward(
             &discovery,
             Some(&minted),
@@ -831,7 +835,7 @@ mod tests {
         // Expired again: an effect call meets the dead id. The session is
         // still healed for the next frame, but the call itself is never
         // resent — it is reported outcome-unknown.
-        thread::sleep(Duration::from_millis(80));
+        thread::sleep(Duration::from_millis(300));
         forward(
             &discovery,
             Some(&healed),

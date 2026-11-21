@@ -13,8 +13,12 @@ own process serving declaratively-registered tool services.
 - `services.toml` — the registration file (`[server]`, `[[context]]`,
   `[[service]]` with `callers`, `control`, `[service.backend]`,
   `[[service.tools]]`). Validated before anything binds: duplicate tool
-  names across services, unknown `control` entries, non-closed schemas and
-  malformed backends all fail startup.
+  names across services, unknown `control` entries, non-closed schemas,
+  malformed backends and an out-of-range `top_k` all fail startup.
+  `[server] projection = "top_k"` with `top_k = <1..100>` enables
+  query-bearing `tools/list` schema projection; omit it (or set `"full"`)
+  for the traditional complete list. A query-less list is always full, and
+  `tools/search` works in either mode.
 - State root — resolves as `--home`, then `FLR_HOME`, then the platform
   user-data dir. Holds owner-only `discovery.json` (endpoint, generation,
   per-caller bearer tokens). Every command touching a running sidecar needs

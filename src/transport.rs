@@ -1436,7 +1436,10 @@ mod tests {
             &definition,
         );
         let session = session.expect("initialize mints a session");
-        service.set_session_idle_ttl(Duration::from_millis(60));
+        // The TTL must outlast the handoff from initialize to the call on a
+        // slow debug runner, or the row is already gone before the call can
+        // pin it. The sleep below still exceeds the TTL, so the pin is real.
+        service.set_session_idle_ttl(Duration::from_millis(500));
 
         // A session-bound call that runs well past the TTL.
         let call_body = encode_http_body(
@@ -1460,7 +1463,7 @@ mod tests {
         started_rx
             .recv_timeout(Duration::from_secs(10))
             .expect("the call is in-flight");
-        thread::sleep(Duration::from_millis(100));
+        thread::sleep(Duration::from_millis(800));
 
         // The reap this admission runs must keep the pinned row: a second
         // session-bound frame is still served, never 404.
@@ -1477,7 +1480,7 @@ mod tests {
         assert_eq!(status, 200, "the pinned call completes normally");
 
         // Released and idle again: the next table access collects the row.
-        thread::sleep(Duration::from_millis(100));
+        thread::sleep(Duration::from_millis(800));
         let (status, _, _) = exchange_or_retry(&discovery, Some(&session), &list_body, &definition);
         assert_eq!(status, 404, "an idle unpinned session is reaped");
 

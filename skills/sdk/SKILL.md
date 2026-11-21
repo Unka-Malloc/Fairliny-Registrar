@@ -23,6 +23,11 @@ Registration::new(
 Compose the registrations into a `Registry` (or let `Dispatcher` do it),
 build an `McpServerEngine` over a `McpServerDefinition`, and serve.
 
+- `Dispatcher::with_tool_projection(ToolProjection::TopK { limit })` opts
+  into query-bearing `tools/list` schema projection. The default is
+  `ToolProjection::Full`; even in `TopK` mode, a query-less `tools/list`
+  returns the complete catalog and every entry stays callable. The same
+  BM25 + lightweight semantic rerank backs `tools/search` in every mode.
 - `ToolSpec::declared(name, description, input_schema, control, effect)` —
   the `input_schema` must be an object schema; closed schemas
   (`additionalProperties: false`) are the admission discipline: undeclared

@@ -182,11 +182,47 @@ whole union first:
 ```
 
 The engine tokenizes tool names, descriptions and declared schema prose,
-scores them with Okapi BM25, and returns complete, callable catalog entries
-for the best `limit` matches (default 10, max 100), plus each score and the
-total number of matching tools. `tools/list` is unchanged and still serves
-the complete catalog; the index is built once from the catalog snapshot
-because the advertised capability is `listChanged: false`.
+ranks them with Okapi BM25, then reranks the candidates with a lightweight
+local semantic pass: cosine similarity over padded character trigrams, which
+bridges morphology (`delete`/`deletion`) and small typos (`conversaton`) with
+no model, network call or host vocabulary. It returns complete, callable
+catalog entries for the best `limit` matches (default 10, max 100), each
+blended score, `semanticRerank: true`, and the total number of BM25-matching
+tools. The index is built once from the catalog snapshot because the
+advertised capability is `listChanged: false`.
+
+## On-demand Top-K projection (all modes)
+
+With 100+ mounted tools, listing every schema is the expensive cold-start
+path. A deployment opts into projection explicitly:
+
+```toml
+[server]
+projection = "top_k"   # omit (or "full") for the traditional complete list
+top_k = 8              # default 10, 1..100
+```
+
+Then `tools/list` accepts the same natural-language intent:
+
+```json
+{"jsonrpc":"2.0","id":2,"method":"tools/list",
+ "params":{"query":"delete a conversation","limit":5}}
+```
+
+It returns only the ranked schemas (`limit` may be smaller than, but not
+larger than, the configured `top_k`), complete and callable as-is, plus a
+`projection` block with `mode`, `query`, `limit`, `total` positive matches,
+`catalogSize` and `semanticRerank`. The projection is advertised in
+`initialize` under `capabilities.tools.projection`.
+
+Compatibility is explicit in both directions:
+
+- `projection = "full"` (the default) serves the traditional full catalog
+  and refuses a query-bearing `tools/list` rather than silently ignoring it.
+- In `top_k` mode, a `tools/list` without a `query` still returns the full
+  catalog, so an unaware client is unaffected.
+- Projection shapes only `tools/list`. Every catalog entry remains callable
+  through `tools/call`, whether or not it appeared in a projection.
 
 ## Choosing
 
