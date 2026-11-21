@@ -123,11 +123,15 @@ fn foreign_discovery_published() -> bool {
 /// inadmissible document behind that a live previous-contract holder
 /// publishes, while a compatible successor that already owns the lease
 /// simply has not published its own document yet. The tie is the
-/// document's own endpoint: dead, or answering this contract's peer
-/// proof, the holder is not the publisher and the document is merely
-/// stale. Anything the probe cannot classify keeps the conservative
-/// verdict — a live holder that never republishes must not degrade back
-/// into a wait.
+/// document's own endpoint probed against the document's own material:
+/// the endpoint must own the document — through the peer key the
+/// document publishes, or through the pre-proof admission signature the
+/// rejecting generation answers with. Anything the probe cannot tie —
+/// a dead port, a squatter's inconclusive reply — is indeterminate,
+/// never a verdict. And because a probe takes real time, the verdict is
+/// owed only to the document it classified: the file is re-read and the
+/// lease re-established after it, so a successor publishing mid-probe
+/// — or a holder that already left — answers for itself instead.
 fn foreign_holder_live() -> bool {
     let Ok(path) = transport::discovery_path_read_only() else {
         return false;
@@ -141,19 +145,23 @@ fn foreign_holder_live() -> bool {
     {
         return false;
     }
-    let endpoint = serde_json::from_str::<Value>(&text)
-        .ok()
-        .and_then(|value| {
-            value
-                .get("endpoint")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-        })
+    let document = serde_json::from_str::<Value>(&text).unwrap_or_default();
+    let endpoint = document
+        .get("endpoint")
+        .and_then(Value::as_str)
         .unwrap_or_default();
-    matches!(
-        transport::endpoint_contract(&endpoint),
-        transport::EndpointContract::Foreign
-    )
+    let peer_key = document.get("peerKey").and_then(Value::as_str);
+    if !matches!(
+        transport::endpoint_contract(endpoint, peer_key),
+        transport::EndpointContract::Owned
+    ) {
+        return false;
+    }
+    service_lease_held()
+        && private_state::read_existing_private_text_bounded(&path, 16 * 1024)
+            .ok()
+            .flatten()
+            .is_some_and(|current| current == text)
 }
 
 /// Reclaim a document this binary cannot admit once the lease is
@@ -216,6 +224,35 @@ fn service_lease_held() -> bool {
     match lease.try_lock_exclusive() {
         Ok(()) => false,
         Err(error) => lock_contended(&error),
+    }
+}
+
+/// Claim the service lease for a serving generation. Contention is
+/// retried across a short window: housekeeping — stale-discovery
+/// reclaim — holds the same lock across a read and an unlink, and a
+/// one-shot attempt that lands inside that hold would die on a race the
+/// slot outlives by far. The bound only absorbs the housekeeping hold;
+/// a lease still contended when it ends is a genuinely running service
+/// and surfaces `mcp_service_already_running` as before.
+fn claim_service_lease(root: &Path) -> Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.create(true).read(true).write(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let lease = options.open(root.join("service.lock"))?;
+    let mut attempts = 0;
+    loop {
+        match lease.try_lock_exclusive() {
+            Ok(()) => return Ok(lease),
+            Err(error) if lock_contended(&error) && attempts < 80 => {
+                attempts += 1;
+                thread::sleep(Duration::from_millis(25));
+            }
+            Err(_) => return Err(anyhow!("mcp_service_already_running")),
+        }
     }
 }
 fn clean_stale_generation(generation: &str) {
@@ -468,17 +505,7 @@ pub fn serve(config: &Path) -> Result<Value> {
     let (application, definition, context_fields) = config::load_dispatcher(config)?;
     let root = private_state::state_root()?;
     private_state::ensure_private_dir(&root)?;
-    let mut options = fs::OpenOptions::new();
-    options.create(true).read(true).write(true).truncate(false);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let lease = options.open(root.join("service.lock"))?;
-    lease
-        .try_lock_exclusive()
-        .map_err(|_| anyhow!("mcp_service_already_running"))?;
+    let lease = claim_service_lease(&root)?;
     let service = HttpService::start(application, definition, context_fields)?;
     // Park until the generation's own signal: a control-stop request or the
     // listener thread ending. No poll loop — the signals fire exactly once.
@@ -752,6 +779,93 @@ mod tests {
             }
         });
         (port, accepts, halt, handle)
+    }
+
+    /// The pre-proof contract's admission boundary: every request passes
+    /// the exact-Host gate before the bearer gate, so a correct-Host
+    /// probe earns 401 and a wrong-Host one 400 — the signature a live
+    /// boundary of that generation emits on its own port. `delay`
+    /// stretches each answer so a test can race the probe.
+    fn legacy_boundary(
+        delay: Duration,
+    ) -> (
+        u16,
+        Arc<AtomicUsize>,
+        Arc<AtomicBool>,
+        thread::JoinHandle<()>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let port = listener.local_addr().expect("address").port();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let halt = Arc::new(AtomicBool::new(false));
+        let handle = thread::spawn({
+            let accepts = Arc::clone(&accepts);
+            let halt = Arc::clone(&halt);
+            move || {
+                while !halt.load(Ordering::SeqCst) {
+                    let mut stream = match listener.accept() {
+                        Ok((stream, _)) => stream,
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(5));
+                            continue;
+                        }
+                        Err(_) => break,
+                    };
+                    accepts.fetch_add(1, Ordering::SeqCst);
+                    stream.set_nonblocking(false).expect("blocking stream");
+                    let Some(head) = read_request_head(&mut stream) else {
+                        continue;
+                    };
+                    let own = format!("host: 127.0.0.1:{port}");
+                    let exact_host = head.split("\r\n").any(|line| line == own);
+                    thread::sleep(delay);
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 {}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                        if exact_host {
+                            "401 Unauthorized"
+                        } else {
+                            "400 Bad Request"
+                        }
+                    );
+                }
+            }
+        });
+        (port, accepts, halt, handle)
+    }
+
+    /// A squatter answering every request with one fixed status — an
+    /// unrelated listener reusing a dead generation's port: it replies,
+    /// but it owns nothing the rejected document names.
+    fn fixed_reply(status: &'static str) -> (u16, Arc<AtomicBool>, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let port = listener.local_addr().expect("address").port();
+        let halt = Arc::new(AtomicBool::new(false));
+        let handle = thread::spawn({
+            let halt = Arc::clone(&halt);
+            move || {
+                while !halt.load(Ordering::SeqCst) {
+                    let mut stream = match listener.accept() {
+                        Ok((stream, _)) => stream,
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(5));
+                            continue;
+                        }
+                        Err(_) => break,
+                    };
+                    stream.set_nonblocking(false).expect("blocking stream");
+                    if read_request_head(&mut stream).is_some() {
+                        let _ = write!(
+                            stream,
+                            "HTTP/1.1 {status}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                        );
+                    }
+                }
+            }
+        });
+        (port, halt, handle)
     }
 
     /// A well-formed discovery document naming `port` — the shape the
@@ -1390,15 +1504,16 @@ mod tests {
     /// direction instead of waiting for the old generation to exit or
     /// republish — the hang the upgrade path hit. The verdict is tied to
     /// the holder through the document's own endpoint: the fixture
-    /// stands in for the live previous-contract listener by accepting
-    /// connections it never answers on this contract.
+    /// stands in for the live previous-contract listener by answering
+    /// that generation's admission signature — the bearer gate's 401
+    /// behind the exact-Host gate's 400.
     #[test]
     fn a_pre_upgrade_document_fails_stop_with_direction() {
         let _serial = private_state::STATE_ROOT_TEST_LOCK
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         let root = state_root("stop-foreign");
-        let (port, _accepts, halt, server) = silent_squatter();
+        let (port, _accepts, halt, server) = legacy_boundary(Duration::ZERO);
         publish_legacy(&root, port);
         let lease = hold_lease(&root);
 
@@ -1506,17 +1621,19 @@ mod tests {
     }
 
     /// The verdict's tie to the holder: an inadmissible document is live
-    /// only while its own endpoint answers in a contract this binary
-    /// cannot prove. A dead endpoint — or one answering this contract's
-    /// peer proof — marks the document a stale leftover the current
-    /// holder will replace; a listener that cannot disprove the foreign
-    /// holder keeps the conservative verdict.
+    /// only while its own endpoint owns it. A dead endpoint — or one
+    /// answering this contract's peer proof for another generation —
+    /// marks the document a stale leftover the current holder will
+    /// replace; a squatter's inconclusive or absent reply is
+    /// indeterminate, never evidence; only the rejected generation's own
+    /// admission signature earns the verdict.
     #[test]
     fn a_foreign_document_is_live_only_through_its_own_endpoint() {
         let _serial = private_state::STATE_ROOT_TEST_LOCK
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         let root = state_root("foreign-tie");
+        let lease = hold_lease(&root);
         let dead_port = {
             let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
             let port = listener.local_addr().expect("address").port();
@@ -1529,8 +1646,9 @@ mod tests {
             "a dead endpoint marks the document a stale leftover"
         );
 
-        // The endpoint answers this contract's peer proof: a compatible
-        // holder already serving but not yet republished.
+        // The endpoint answers this contract's peer proof for a key the
+        // document does not carry: a compatible holder already serving
+        // but not yet republished.
         let (port, _stops, halt, server) = proving_service(&"c".repeat(64), "202 Accepted");
         publish_legacy(&root, port);
         assert!(
@@ -1538,19 +1656,164 @@ mod tests {
             "an endpoint proving this contract is a starting holder, not a foreign one"
         );
 
-        // A listener that accepts but never answers cannot disprove the
-        // foreign holder — the conservative verdict stands.
+        // An unrelated listener reusing the port answers but owns
+        // nothing the document names — indeterminate, never a verdict.
+        let (refuse_port, halt_refuse, server_refuse) = fixed_reply("404 Not Found");
+        publish_legacy(&root, refuse_port);
+        assert!(
+            !foreign_holder_live(),
+            "an inconclusive reply is indeterminate, not a foreign verdict"
+        );
         let (squat_port, _accepts, halt_squat, server_squat) = silent_squatter();
         publish_legacy(&root, squat_port);
         assert!(
-            foreign_holder_live(),
-            "an unproven listener keeps the foreign verdict"
+            !foreign_holder_live(),
+            "an unanswered probe is indeterminate, not a foreign verdict"
         );
 
+        // The rejected generation's own admission signature — the bearer
+        // gate's 401 behind the exact-Host gate's 400 — is the ownership
+        // a document without a peer key can demonstrate.
+        let (legacy_port, _accepts_legacy, halt_legacy, server_legacy) =
+            legacy_boundary(Duration::ZERO);
+        publish_legacy(&root, legacy_port);
+        assert!(
+            foreign_holder_live(),
+            "the pre-proof admission signature ties the endpoint to the document"
+        );
+
+        drop(lease);
         halt.store(true, Ordering::SeqCst);
+        halt_refuse.store(true, Ordering::SeqCst);
         halt_squat.store(true, Ordering::SeqCst);
+        halt_legacy.store(true, Ordering::SeqCst);
         server.join().expect("fixture server");
+        server_refuse.join().expect("fixture server");
         server_squat.join().expect("fixture server");
+        server_legacy.join().expect("fixture server");
+        private_state::clear_state_root_override();
+        fs::remove_dir_all(&root).expect("cleanup");
+    }
+
+    /// A document this reader rejects can still carry the peer key its
+    /// generation published: verifying the challenge against that key
+    /// ties the live endpoint to the document directly — the released
+    /// generation whose catalog outgrew this reader's bound is a live
+    /// foreign holder, not a successor that will republish.
+    #[test]
+    fn a_rejected_document_proves_its_holder_through_its_peer_key() {
+        let _serial = private_state::STATE_ROOT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let root = state_root("foreign-peer-key");
+        let peer_key = "c".repeat(64);
+        let (port, _stops, halt, server) = proving_service(&peer_key, "202 Accepted");
+        // The released generation's document: same contract shape —
+        // peer key included — but a catalog over this reader's bound.
+        let mut document = serde_json::to_value(fixture_document(port)).expect("document");
+        let object = document.as_object_mut().expect("object");
+        object.insert(
+            "effectTools".to_owned(),
+            Value::Array(
+                (0..=256)
+                    .map(|index| Value::String(format!("tool_{index}")))
+                    .collect(),
+            ),
+        );
+        private_state::atomic_write_private_text_bounded(
+            &root.join("discovery.json"),
+            &document.to_string(),
+            16 * 1024,
+        )
+        .expect("publish discovery");
+        let lease = hold_lease(&root);
+        assert!(
+            foreign_holder_live(),
+            "the endpoint proved the document's own peer key — the holder owns it"
+        );
+
+        drop(lease);
+        halt.store(true, Ordering::SeqCst);
+        server.join().expect("fixture server");
+        private_state::clear_state_root_override();
+        fs::remove_dir_all(&root).expect("cleanup");
+    }
+
+    /// A verdict is owed only to the document it classified: the probe
+    /// takes real time, and a successor republishing mid-probe already
+    /// answered the question. The file is re-read after the probe, so
+    /// the classified document's verdict cannot land on its successor's
+    /// publication.
+    #[test]
+    fn a_verdict_dies_with_the_document_it_classified() {
+        let _serial = private_state::STATE_ROOT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let root = state_root("foreign-recheck");
+        // A slow pre-proof boundary: the probe holds its answer long
+        // enough for the successor's publication to land mid-probe.
+        let (port, accepts, halt, server) = legacy_boundary(Duration::from_millis(350));
+        publish_legacy(&root, port);
+        let lease = hold_lease(&root);
+
+        let probe = thread::spawn(foreign_holder_live);
+        // The probe's first contact proves it already classified the
+        // legacy document — the swap now lands strictly mid-probe.
+        for _ in 0..400 {
+            if accepts.load(Ordering::SeqCst) > 0 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert!(accepts.load(Ordering::SeqCst) > 0, "the probe connected");
+        publish(&root, &fixture_document(9));
+        assert!(
+            !probe.join().expect("probe thread"),
+            "the verdict dies with the document it classified"
+        );
+
+        drop(lease);
+        halt.store(true, Ordering::SeqCst);
+        server.join().expect("fixture server");
+        private_state::clear_state_root_override();
+        fs::remove_dir_all(&root).expect("cleanup");
+    }
+
+    /// A serve child spawned inside a housekeeping lock hold must not
+    /// die on the cleaner: claiming the lease absorbs the brief hold and
+    /// acquires the moment it ends — while a lease held past the
+    /// absorption bound is still a running service's.
+    #[test]
+    fn a_transient_lease_hold_does_not_fail_the_claim() {
+        let _serial = private_state::STATE_ROOT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let root = state_root("claim-contend");
+        let lease = hold_lease(&root);
+        let claim = thread::spawn({
+            let root = root.clone();
+            move || claim_service_lease(&root).map(|_| ())
+        });
+        thread::sleep(Duration::from_millis(150));
+        assert!(
+            !claim.is_finished(),
+            "the claim waits out the housekeeping hold instead of dying"
+        );
+        drop(lease);
+        claim
+            .join()
+            .expect("claim thread")
+            .expect("the released lease is claimed");
+
+        let lease = hold_lease(&root);
+        let error = claim_service_lease(&root).expect_err("a held lease refuses");
+        assert_eq!(
+            error.to_string(),
+            "mcp_service_already_running",
+            "a lease held past the bound is still the running service's"
+        );
+        drop(lease);
+
         private_state::clear_state_root_override();
         fs::remove_dir_all(&root).expect("cleanup");
     }
