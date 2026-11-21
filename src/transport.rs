@@ -1464,27 +1464,34 @@ pub(crate) enum EndpointContract {
     /// Nothing listens on the named port — the document's publisher is
     /// gone and the document is a stale leftover.
     Dead,
-    /// The endpoint answers this contract's peer challenge with a
-    /// well-formed proof — the live holder speaks this contract, so the
-    /// inadmissible document is a predecessor's leftover the holder will
-    /// replace with its own publication.
-    Ours,
-    /// Something answers but not this contract's proof, or the endpoint
-    /// cannot be resolved to a probe at all — the live holder is a
-    /// generation this binary cannot admit.
-    Foreign,
+    /// The live endpoint owns the rejected document. A document carrying
+    /// a peer key proves it directly: the endpoint answered a fresh
+    /// challenge HMACed with exactly that key, which only the document's
+    /// publisher holds. A document too old to carry one proves it
+    /// through the pre-proof contract's admission signature — the
+    /// exact-Host gate answering before the bearer gate, a pair only a
+    /// live boundary of that generation emits.
+    Owned,
+    /// The probe could not tie the live endpoint to the rejected
+    /// document: no answer, an answer no contract this binary knows, or
+    /// a well-formed proof for a different key — a compatible holder
+    /// already serving whose own publication is still coming.
+    /// Indeterminate is never a verdict.
+    Indeterminate,
 }
 
-/// Classify the endpoint an inadmissible discovery document names. The
-/// challenge goes out with no expectation beyond the answer's shape —
-/// the peer key needed to verify a proof is exactly what a foreign
-/// document does not carry — so a well-formed proof marks this contract
-/// and anything else is foreign. A document that cannot even name a
-/// probe resolves `Foreign`: the conservative verdict keeps a live
-/// unverifiable holder out of the stale-cleanup path.
-pub(crate) fn endpoint_contract(endpoint: &str) -> EndpointContract {
+/// Classify the endpoint an inadmissible discovery document names
+/// against the document's own material. `peer_key` is the document's
+/// published key when it carries one: a challenge answered with a proof
+/// verified against it ties the live endpoint to the document — the
+/// only ownership a foreign holder can demonstrate. Everything the
+/// probe cannot tie — an unanswered or inconclusive reply, a proof for
+/// another generation's key, an endpoint that cannot be resolved at
+/// all — is `Indeterminate`, so a squatter that reused a dead
+/// generation's port can never mint an upgrade verdict.
+pub(crate) fn endpoint_contract(endpoint: &str, peer_key: Option<&str>) -> EndpointContract {
     let Some(port) = control_port(endpoint) else {
-        return EndpointContract::Foreign;
+        return EndpointContract::Indeterminate;
     };
     let Some(mut connection) = BareConnection::connect(port, PEER_PROOF_TIMEOUT) else {
         return EndpointContract::Dead;
@@ -1497,22 +1504,58 @@ pub(crate) fn endpoint_contract(endpoint: &str) -> EndpointContract {
         .send(request.as_bytes(), Some(PEER_PROOF_TIMEOUT))
         .is_err()
     {
-        return EndpointContract::Foreign;
+        return EndpointContract::Indeterminate;
     }
-    match connection.reply(
+    let ReplyRead::Reply(reply) = connection.reply(
         Some(Instant::now() + PEER_PROOF_TIMEOUT),
         None,
         MAX_HTTP_HEADER_BYTES,
-    ) {
-        ReplyRead::Reply(reply)
-            if reply.status == 200
-                && std::str::from_utf8(reply.body.trim_ascii())
-                    .is_ok_and(|proof| lowercase_hex(proof, 64)) =>
-        {
-            EndpointContract::Ours
+    ) else {
+        return EndpointContract::Indeterminate;
+    };
+    match reply.status {
+        // This contract's proof shape. Verified against the document's
+        // own key the endpoint is the publisher; every other outcome —
+        // a proof for another generation's key, a malformed body, or no
+        // usable key in the document — leaves the document unowned.
+        200 => {
+            let owned = std::str::from_utf8(reply.body.trim_ascii())
+                .ok()
+                .filter(|proof| lowercase_hex(proof, 64))
+                .zip(peer_key.filter(|key| lowercase_hex(key, 64)))
+                .is_some_and(|(proof, peer_key)| {
+                    constant_time_eq(proof, &peer_proof(peer_key, &challenge))
+                });
+            if owned {
+                EndpointContract::Owned
+            } else {
+                EndpointContract::Indeterminate
+            }
         }
-        _ => EndpointContract::Foreign,
+        // The pre-proof contract has no challenge to answer: every path
+        // reaches its bearer gate only after the exact-Host gate, so the
+        // challenge earns a 401 while a wrong-Host request earns a 400.
+        // That ordered pair is the admission signature a live boundary
+        // of the rejected document's generation emits on its own port —
+        // the endpoint owns the document. A squatter that merely answers
+        // 401 fails the Host arm and stays indeterminate.
+        401 if foreign_host_gate(port) => EndpointContract::Owned,
+        _ => EndpointContract::Indeterminate,
     }
+}
+
+/// The Host-gate arm of the pre-proof admission signature: a request
+/// whose Host is not the endpoint's own numeric loopback must be
+/// refused before the bearer check with a 400. Paired with the 401 a
+/// correct-Host request earns, it identifies a live boundary that
+/// predates the peer proof — a generic listener answering 401 to
+/// everything fails this arm.
+fn foreign_host_gate(port: u16) -> bool {
+    let request = format!(
+        "GET /control/peer HTTP/1.1\r\nhost: 127.0.0.2:{port}\r\nconnection: close\r\n\r\n"
+    );
+    control_exchange(port, &request, Some(PEER_PROOF_TIMEOUT))
+        .is_some_and(|(status, _)| status == 400)
 }
 
 fn constant_time_eq(left: &str, right: &str) -> bool {
