@@ -154,10 +154,10 @@ fail startup.
 
 ## 3. Presets
 
-`presets/subagents.toml` is a worked example: MeshHost's five
-admitted subagent tools routed to `meshhost subagents execute --stdin-json`
-over `mesh.stdio.v1`, `subagent_cancel` on the control channel, and
-the adapter-registry caller set (`antigravity`, `claude-code`, `codex`,
+`presets/subagents.toml` is a worked example: a host's five admitted
+subagent tools routed to `mesh-host subagents execute --stdin-json` over
+`mesh.stdio.v1`, `subagent_cancel` on the control channel, and the
+adapter-registry caller set (`antigravity`, `claude-code`, `codex`,
 `cursor`).
 
 Read-only tools (`subagents_list`, `subagent_probe`) keep no

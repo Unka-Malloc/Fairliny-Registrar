@@ -80,8 +80,8 @@ pub(crate) fn reserved_context_attribute(value: &str) -> bool {
 /// environment variable the connector reads, the loopback header it forwards,
 /// and the caller-scope attribute the backend receives.
 ///
-/// The mapping is declared once per service deployment — the MeshHost preset
-/// maps its conversation, membership and dispatch ids through it — and is
+/// The mapping is declared once per service deployment — a preset can map
+/// its conversation, membership and dispatch ids through it — and is
 /// published inside the discovery document so the connector learns it from
 /// the service rather than carrying a compiled-in copy.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

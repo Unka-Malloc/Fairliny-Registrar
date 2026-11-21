@@ -6,10 +6,9 @@ handler backend — and the dispatcher serves their union catalog over
 authenticated MCP: stdio for embedding, numeric-loopback HTTP for local
 callers behind per-caller ephemeral bearer tokens.
 
-The machinery is the service-neutral core extracted from MeshHost's
-`gateway`, generalized so the dispatcher carries no host or
-agent semantics of its own. `flr` is the standalone binary that serves
-declaratively-registered services from a TOML file.
+The machinery is a service-neutral dispatcher core, generalized so it
+carries no host or agent semantics of its own. `flr` is the standalone
+binary that serves declaratively-registered services from a TOML file.
 
 ```text
 flr serve --config services.toml [--home <dir>]   # foreground

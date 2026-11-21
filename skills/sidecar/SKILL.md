@@ -61,7 +61,7 @@ is never resent — it reports `mcp_outcome_unknown` (below).
 - A `--caller` absent from every registration's `callers` is refused before
   the first frame, with stderr naming the admitted set.
 - `[[context]]` fields become env vars the connector forwards as headers:
-  set `<env>` (e.g. `MESH_MCP_CONVERSATION_ID`) on the connector process
+  set `<env>` (e.g. `MESH_CONVERSATION_ID`) on the connector process
   to bind that attribute into the caller scope for every call.
 - An `effect` tool whose request was sent but whose answer is lost reports
   `mcp_outcome_unknown` (`requestMayHaveExecuted`, `retryable=false`); a
@@ -81,7 +81,7 @@ so a cancel reaches the backend while an ordinary call is still running.
 
 ## Presets
 
-`presets/subagents.toml` is the reference registration: MeshHost's
-five admitted tools, its caller set, its child protocol and its control
+`presets/subagents.toml` is the reference registration: a host's five
+admitted tools, its caller set, its child protocol and its control
 reservation — copy the shape, keep your own `callers` honest, mark
 `effect = true` on effect-bearing tools.
