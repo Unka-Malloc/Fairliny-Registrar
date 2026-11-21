@@ -128,9 +128,14 @@ fn foreign_discovery_published() -> bool {
 /// document publishes, or through the pre-proof admission signature the
 /// rejecting generation answers with. Anything the probe cannot tie —
 /// a dead port, a squatter's inconclusive reply — is indeterminate,
-/// never a verdict. And because a probe takes real time, the verdict is
-/// owed only to the generation that proved the document: the lease is
-/// re-established, the file re-read and the endpoint re-proved against
+/// never a verdict. No caller credential crosses merely because an
+/// endpoint answers: the lease must place a live generation on the
+/// state root before a document bearer is sent, and it is
+/// re-established once more after the final proof, because a publisher
+/// can answer the probe and then crash, leaving the unchanged document
+/// beside a lease it no longer holds. And because a probe takes real
+/// time, the verdict is owed only to the generation that proved the
+/// document: the file is re-read and the endpoint re-proved against
 /// the document's own material after the first classification, so a
 /// successor publishing mid-probe — or a proven generation that left
 /// while a successor acquired the lease before republishing — answers
@@ -160,7 +165,7 @@ fn foreign_holder_live() -> bool {
         .map(|tokens| tokens.values().filter_map(Value::as_str).collect())
         .unwrap_or_default();
     if !matches!(
-        transport::endpoint_contract(endpoint, peer_key, &bearers),
+        transport::endpoint_contract(endpoint, peer_key, &bearers, &service_lease_held),
         transport::EndpointContract::Owned
     ) {
         return false;
@@ -168,23 +173,27 @@ fn foreign_holder_live() -> bool {
     // The recheck is pinned to the generation the probe proved: someone
     // must still hold the lease, the file must still be the classified
     // document, and the endpoint must still prove the document's own
-    // material. A proven generation that exited — document left behind
-    // while a successor acquired the lease before it could publish —
-    // leaves an endpoint that answers for nobody, and the verdict dies
-    // with it.
+    // material — and the lease is re-established once more after that
+    // final proof, because a publisher can answer the probe and then
+    // crash, leaving the unchanged document beside a lease it no
+    // longer holds. A proven generation that exited — document left
+    // behind while a successor acquired the lease before it could
+    // publish — leaves an endpoint that answers for nobody, and the
+    // verdict dies with it.
     service_lease_held()
         && private_state::read_existing_private_text_bounded(&path, 16 * 1024)
             .ok()
             .flatten()
             .is_some_and(|current| current == text)
         && matches!(
-            transport::endpoint_contract(endpoint, peer_key, &bearers),
+            transport::endpoint_contract(endpoint, peer_key, &bearers, &service_lease_held),
             transport::EndpointContract::Owned
         )
         && private_state::read_existing_private_text_bounded(&path, 16 * 1024)
             .ok()
             .flatten()
             .is_some_and(|current| current == text)
+        && service_lease_held()
 }
 
 /// Reclaim a document this binary cannot admit once the lease is
@@ -861,20 +870,37 @@ mod tests {
         (port, accepts, halt, handle)
     }
 
+    /// How a `legacy_boundary` fixture's bearer gate rules on a
+    /// presented credential. `AnyBearer` admits whatever crosses — a
+    /// mimic speaking the signature while knowing no credential.
+    /// `Format` admits anything in the published token's shape — a gate
+    /// that checks a credential's form, never its identity. `Exact`
+    /// holds the published caller credential itself.
+    enum CredentialGate {
+        AnyBearer,
+        Format,
+        Exact(String),
+    }
+
     /// The pre-proof contract's admission boundary: every request passes
     /// the exact-Host gate before the bearer gate, so a correct-Host
     /// request without a credential earns 401 and a wrong-Host one 400 —
     /// the compatibility signature a live boundary of that generation
-    /// emits on its own port. Admitted requests reach the routes: the
-    /// fixture honors `admitted` as the published caller credential —
-    /// `None` speaks the signature while discriminating no credential,
-    /// a mimic that answers the pair without owning the document.
-    /// `delay` stretches each answer so a test can race the probe.
+    /// emits on its own port. Admitted requests reach the routes: `gate`
+    /// rules each presented credential and `health_status` is what an
+    /// admitted `GET /health` earns — the fixture's own knobs for
+    /// boundaries that mimic the signature without owning the document.
+    /// `accepts` counts the connections it saw, `bearers` the requests
+    /// that carried an Authorization header — the evidence for whether
+    /// a credential ever crossed. `delay` stretches each answer so a
+    /// test can race the probe.
     fn legacy_boundary(
         delay: Duration,
-        admitted: Option<&str>,
+        gate: CredentialGate,
+        health_status: &'static str,
     ) -> (
         u16,
+        Arc<AtomicUsize>,
         Arc<AtomicUsize>,
         Arc<AtomicBool>,
         thread::JoinHandle<()>,
@@ -883,11 +909,12 @@ mod tests {
         listener.set_nonblocking(true).expect("nonblocking");
         let port = listener.local_addr().expect("address").port();
         let accepts = Arc::new(AtomicUsize::new(0));
+        let bearers = Arc::new(AtomicUsize::new(0));
         let halt = Arc::new(AtomicBool::new(false));
         let handle = thread::spawn({
             let accepts = Arc::clone(&accepts);
+            let bearers = Arc::clone(&bearers);
             let halt = Arc::clone(&halt);
-            let admitted = admitted.map(str::to_owned);
             move || {
                 while !halt.load(Ordering::SeqCst) {
                     let mut stream = match listener.accept() {
@@ -903,21 +930,34 @@ mod tests {
                     let Some(head) = read_request_head(&mut stream) else {
                         continue;
                     };
+                    if head
+                        .split("\r\n")
+                        .any(|line| line.starts_with("authorization:"))
+                    {
+                        bearers.fetch_add(1, Ordering::SeqCst);
+                    }
                     let own = format!("host: 127.0.0.1:{port}");
                     let exact_host = head.split("\r\n").any(|line| line == own);
                     let bearer = head
                         .split("\r\n")
                         .find_map(|line| line.strip_prefix("authorization: Bearer "));
-                    let admitted_request = admitted.as_deref().map_or(bearer.is_some(), |token| {
-                        bearer.is_some_and(|seen| seen == token)
-                    });
+                    let admitted_request = match &gate {
+                        CredentialGate::AnyBearer => bearer.is_some(),
+                        CredentialGate::Format => bearer.is_some_and(|seen| {
+                            seen.len() == 64
+                                && seen.bytes().all(|byte| {
+                                    byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)
+                                })
+                        }),
+                        CredentialGate::Exact(token) => bearer.is_some_and(|seen| seen == token),
+                    };
                     thread::sleep(delay);
                     let status = if !exact_host {
                         "400 Bad Request"
                     } else if !admitted_request {
                         "401 Unauthorized"
                     } else if head.starts_with("GET /health ") {
-                        "204 No Content"
+                        health_status
                     } else {
                         "404 Not Found"
                     };
@@ -928,7 +968,7 @@ mod tests {
                 }
             }
         });
-        (port, accepts, halt, handle)
+        (port, accepts, bearers, halt, handle)
     }
 
     /// A squatter answering every request with one fixed status — an
@@ -1186,6 +1226,57 @@ mod tests {
                 }
                 // The generation exits with the thread: the listener and
                 // every held socket die with it while discovery stays.
+            }
+        });
+        (port, accepts, handle)
+    }
+
+    /// A proving endpoint that holds the state-root lease itself and
+    /// releases it as its last proof leaves: the holder that answered
+    /// the final challenge and then exited — its lease is demonstrably
+    /// free by the time the reply reaches the probe. `accepts` counts
+    /// the proofs it answered.
+    fn proving_holder_then_exit(
+        root: &Path,
+        peer_key: &str,
+        requests: usize,
+    ) -> (u16, Arc<AtomicUsize>, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("address").port();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let handle = thread::spawn({
+            let root = root.to_path_buf();
+            let peer_key = peer_key.to_owned();
+            let accepts = Arc::clone(&accepts);
+            move || {
+                let mut lease = Some(hold_lease(&root));
+                for index in 0..requests {
+                    let Ok((mut stream, _)) = listener.accept() else {
+                        break;
+                    };
+                    accepts.fetch_add(1, Ordering::SeqCst);
+                    let Some(head) = read_request_head(&mut stream) else {
+                        continue;
+                    };
+                    let challenge = head
+                        .split("x-flr-peer-challenge: ")
+                        .nth(1)
+                        .and_then(|rest| rest.split("\r\n").next())
+                        .unwrap_or_default()
+                        .to_owned();
+                    let proof = transport::peer_proof(&peer_key, &challenge);
+                    if index + 1 == requests {
+                        // The holder's exit: the OS releases the lease
+                        // with the file description, while the proof
+                        // already answered still reaches the probe.
+                        drop(lease.take());
+                    }
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{proof}",
+                        proof.len()
+                    );
+                }
             }
         });
         (port, accepts, handle)
@@ -1673,8 +1764,11 @@ mod tests {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         let root = state_root("stop-foreign");
-        let (port, _accepts, halt, server) =
-            legacy_boundary(Duration::ZERO, Some("d".repeat(64).as_str()));
+        let (port, _accepts, _bearers, halt, server) = legacy_boundary(
+            Duration::ZERO,
+            CredentialGate::Exact("d".repeat(64)),
+            "204 No Content",
+        );
         publish_legacy(&root, port);
         let lease = hold_lease(&root);
 
@@ -1836,29 +1930,65 @@ mod tests {
         // exact-Host gate's 400 — is a compatibility signal, never
         // ownership: a mimic that admits every Bearer without knowing
         // the document's credential is indeterminate.
-        let (mimic_port, _accepts_mimic, halt_mimic, server_mimic) =
-            legacy_boundary(Duration::ZERO, None);
+        let (mimic_port, _accepts_mimic, _bearers_mimic, halt_mimic, server_mimic) =
+            legacy_boundary(Duration::ZERO, CredentialGate::AnyBearer, "204 No Content");
         publish_legacy(&root, mimic_port);
         assert!(
             !foreign_holder_live(),
             "the status pair without credential discrimination is indeterminate"
         );
 
+        // A gate that admits a credential by shape alone — the
+        // contract's token form, never its identity — cannot fake the
+        // refusal of the same-format control the document never
+        // published.
+        let (format_port, _accepts_format, _bearers_format, halt_format, server_format) =
+            legacy_boundary(Duration::ZERO, CredentialGate::Format, "204 No Content");
+        publish_legacy(&root, format_port);
+        assert!(
+            !foreign_holder_live(),
+            "a gate that knows the credential's shape but not its secret is indeterminate"
+        );
+
         // So is a compatible boundary that admits a stranger's token
         // but not the document's: it owns a different publication.
-        let (stranger_port, _accepts_stranger, halt_stranger, server_stranger) =
-            legacy_boundary(Duration::ZERO, Some("e".repeat(64).as_str()));
+        let (stranger_port, _accepts_stranger, _bearers_stranger, halt_stranger, server_stranger) =
+            legacy_boundary(
+                Duration::ZERO,
+                CredentialGate::Exact("e".repeat(64)),
+                "204 No Content",
+            );
         publish_legacy(&root, stranger_port);
         assert!(
             !foreign_holder_live(),
             "a boundary that does not admit the document's bearer is not its publisher"
         );
 
+        // Admission is the contract's exact health answer: an endpoint
+        // whose health route faults under the document's own bearer —
+        // a routing or service error, not recognition — is not the
+        // publisher however faithfully it speaks the signature.
+        let (error_port, _accepts_error, _bearers_error, halt_error, server_error) =
+            legacy_boundary(
+                Duration::ZERO,
+                CredentialGate::Exact("d".repeat(64)),
+                "500 Internal Server Error",
+            );
+        publish_legacy(&root, error_port);
+        assert!(
+            !foreign_holder_live(),
+            "an errored health answer is not the document bearer's admission"
+        );
+
         // The endpoint discriminating the document's own bearer from a
         // stranger's is the ownership a document without a peer key can
         // demonstrate.
-        let (legacy_port, _accepts_legacy, halt_legacy, server_legacy) =
-            legacy_boundary(Duration::ZERO, Some("d".repeat(64).as_str()));
+        let (legacy_port, _accepts_legacy, _bearers_legacy, halt_legacy, server_legacy) =
+            legacy_boundary(
+                Duration::ZERO,
+                CredentialGate::Exact("d".repeat(64)),
+                "204 No Content",
+            );
         publish_legacy(&root, legacy_port);
         assert!(
             foreign_holder_live(),
@@ -1870,13 +2000,17 @@ mod tests {
         halt_refuse.store(true, Ordering::SeqCst);
         halt_squat.store(true, Ordering::SeqCst);
         halt_mimic.store(true, Ordering::SeqCst);
+        halt_format.store(true, Ordering::SeqCst);
         halt_stranger.store(true, Ordering::SeqCst);
+        halt_error.store(true, Ordering::SeqCst);
         halt_legacy.store(true, Ordering::SeqCst);
         server.join().expect("fixture server");
         server_refuse.join().expect("fixture server");
         server_squat.join().expect("fixture server");
         server_mimic.join().expect("fixture server");
+        server_format.join().expect("fixture server");
         server_stranger.join().expect("fixture server");
+        server_error.join().expect("fixture server");
         server_legacy.join().expect("fixture server");
         private_state::clear_state_root_override();
         fs::remove_dir_all(&root).expect("cleanup");
@@ -1922,8 +2056,11 @@ mod tests {
         let root = state_root("foreign-recheck");
         // A slow pre-proof boundary: the probe holds its answer long
         // enough for the successor's publication to land mid-probe.
-        let (port, accepts, halt, server) =
-            legacy_boundary(Duration::from_millis(350), Some("d".repeat(64).as_str()));
+        let (port, accepts, _bearers, halt, server) = legacy_boundary(
+            Duration::from_millis(350),
+            CredentialGate::Exact("d".repeat(64)),
+            "204 No Content",
+        );
         publish_legacy(&root, port);
         let lease = hold_lease(&root);
 
@@ -1962,8 +2099,11 @@ mod tests {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         let root = state_root("foreign-keyed-proof");
-        let (port, _accepts, halt, server) =
-            legacy_boundary(Duration::ZERO, Some("d".repeat(64).as_str()));
+        let (port, _accepts, _bearers, halt, server) = legacy_boundary(
+            Duration::ZERO,
+            CredentialGate::Exact("d".repeat(64)),
+            "204 No Content",
+        );
         publish_oversized_keyed(&root, port);
         let lease = hold_lease(&root);
         assert!(
@@ -2008,6 +2148,81 @@ mod tests {
         );
 
         drop(lease);
+        private_state::clear_state_root_override();
+        fs::remove_dir_all(&root).expect("cleanup");
+    }
+
+    /// The closing recheck's lease revalidation: a publisher that
+    /// answers the final proof and then crashes leaves the unchanged
+    /// document beside a lease it no longer holds — the old proof plus
+    /// the unchanged file must not mint the upgrade verdict for a
+    /// holder that is already gone.
+    #[test]
+    fn a_verdict_dies_when_the_holder_exits_after_its_final_proof() {
+        let _serial = private_state::STATE_ROOT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let root = state_root("foreign-final-proof");
+        let peer_key = "c".repeat(64);
+        // Answers both probes' challenges as the document's generation,
+        // releasing the state-root lease as its final proof leaves —
+        // the prove-then-exit sequence a crashed publisher performs.
+        let (port, accepts, server) = proving_holder_then_exit(&root, &peer_key, 2);
+        publish_oversized_keyed(&root, port);
+        assert!(
+            !foreign_holder_live(),
+            "a proof that outlives its holder is not a verdict"
+        );
+        server.join().expect("the proving generation exits");
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            2,
+            "both proofs were answered before the holder exited"
+        );
+
+        private_state::clear_state_root_override();
+        fs::remove_dir_all(&root).expect("cleanup");
+    }
+
+    /// The unauthenticated signature is compatibility, never ownership:
+    /// with no live generation on the service lease, a squatter that
+    /// answers the full pre-proof admission signature on an exited
+    /// generation's port is still a peer nobody owns — the document's
+    /// caller credential must never cross to it.
+    #[test]
+    fn a_credential_never_crosses_to_a_peer_the_lease_does_not_hold() {
+        let _serial = private_state::STATE_ROOT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let root = state_root("foreign-unverified");
+        // A squatter indistinguishable from the real boundary: the
+        // admission signature, the health answer, even the document's
+        // own credential discrimination ready to answer.
+        let (port, accepts, bearers, halt, server) = legacy_boundary(
+            Duration::ZERO,
+            CredentialGate::Exact("d".repeat(64)),
+            "204 No Content",
+        );
+        publish_legacy(&root, port);
+        // The lock file exists — the generation created it — but
+        // nothing holds it: the documented generation is gone.
+        fs::write(root.join("service.lock"), b"").expect("lease file");
+        assert!(
+            !foreign_holder_live(),
+            "a boundary nobody owns is indeterminate, never a verdict"
+        );
+        assert!(
+            accepts.load(Ordering::SeqCst) > 0,
+            "the probe did contact the endpoint"
+        );
+        assert_eq!(
+            bearers.load(Ordering::SeqCst),
+            0,
+            "no caller credential crossed to the unverified peer"
+        );
+
+        halt.store(true, Ordering::SeqCst);
+        server.join().expect("fixture server");
         private_state::clear_state_root_override();
         fs::remove_dir_all(&root).expect("cleanup");
     }
