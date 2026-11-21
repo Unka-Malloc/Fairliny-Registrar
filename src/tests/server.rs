@@ -904,10 +904,15 @@ fn stdio_rejected_calls_release_their_cancellation_registration() {
     let engine = gate_engine();
     let caller = "caller:gate".to_owned();
     let mut input = Vec::new();
-    // A call before initialize: refused without ever dispatching.
+    // A call before initialize: refused without ever dispatching. Its
+    // worker races the loop's inline initialize — if it runs first the
+    // uninitialized guard refuses it (-32002); if initialize landed
+    // meanwhile the argument check refuses it instead (-32602). Either
+    // way it never reaches the handler, so the admission registration is
+    // released on both exits.
     input.extend(stdio_frame(serde_json::json!({
         "jsonrpc":"2.0","id":1,"method":"tools/call",
-        "params":{"name":"gate_tool","arguments":{}}
+        "params":{"name":"gate_tool","arguments":{"foreign":true}}
     })));
     input.extend(stdio_frame(serde_json::json!({
         "jsonrpc":"2.0","id":2,"method":"initialize",
@@ -944,7 +949,13 @@ fn stdio_rejected_calls_release_their_cancellation_registration() {
     )
     .unwrap();
     let responses = responses_by_id(&output);
-    assert_eq!(responses[&1]["error"]["code"], -32002);
+    assert!(
+        matches!(
+            responses[&1]["error"]["code"].as_i64(),
+            Some(-32002) | Some(-32602)
+        ),
+        "the call is refused whether the worker ran before or after initialize"
+    );
     assert_eq!(responses[&3]["error"]["code"], -32602);
     assert_eq!(responses[&4]["error"]["code"], -32601);
     assert_eq!(
