@@ -2236,17 +2236,36 @@ fn valid_context_header(value: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b':' | b'.' | b'_' | b'-'))
 }
 
+/// What the service's own readiness probe learned about the published
+/// endpoint — kept whole so a peer that proves the document yet cannot
+/// hold the proven socket reports its upgrade requirement instead of
+/// reading as ordinary not-ready.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConnectorHealth {
+    /// The endpoint proved the generation, held the proven channel and
+    /// answered healthy.
+    Ready,
+    /// The peer proved the document's generation but closed the proven
+    /// socket — an older generation speaking the same proof that no
+    /// bound exchange can ride. It is live, so no wait on readiness
+    /// resolves it: the verdict is an upgrade requirement.
+    PeerUpgrade,
+    /// Unreachable, unproven or unhealthy — no verdict worth trusting.
+    Unavailable,
+}
+
 /// Readiness observes transport only; no tool invocation or backend probe
 /// runs. The bearer crosses the same socket the proof pinned — a peer
-/// that proved but closed is not ready by this contract either.
-pub fn connector_health(discovery: &ConnectorDiscovery) -> bool {
+/// that proved but closed is not ready by this contract either, and its
+/// answer is preserved rather than collapsed into not-ready.
+pub fn connector_health(discovery: &ConnectorDiscovery) -> ConnectorHealth {
     let Some(port) = control_port(&discovery.endpoint) else {
-        return false;
+        return ConnectorHealth::Unavailable;
     };
-    let ProvenChannel::Bound(mut connection) =
-        prove_channel(port, &discovery.peer_key, Duration::from_secs(2))
-    else {
-        return false;
+    let mut connection = match prove_channel(port, &discovery.peer_key, Duration::from_secs(2)) {
+        ProvenChannel::Bound(connection) => connection,
+        ProvenChannel::Closed => return ConnectorHealth::PeerUpgrade,
+        ProvenChannel::Unproven => return ConnectorHealth::Unavailable,
     };
     let request = format!(
         "GET /health HTTP/1.1\r\nhost: 127.0.0.1:{port}\r\nauthorization: Bearer {}\r\nconnection: close\r\n\r\n",
@@ -2256,16 +2275,16 @@ pub fn connector_health(discovery: &ConnectorDiscovery) -> bool {
         .send(request.as_bytes(), Some(Duration::from_secs(2)))
         .is_err()
     {
-        return false;
+        return ConnectorHealth::Unavailable;
     }
-    matches!(
-        connection.reply(
-            Some(Instant::now() + Duration::from_secs(2)),
-            None,
-            MAX_HTTP_HEADER_BYTES
-        ),
-        ReplyRead::Reply(reply) if reply.status == 204
-    )
+    match connection.reply(
+        Some(Instant::now() + Duration::from_secs(2)),
+        None,
+        MAX_HTTP_HEADER_BYTES,
+    ) {
+        ReplyRead::Reply(reply) if reply.status == 204 => ConnectorHealth::Ready,
+        _ => ConnectorHealth::Unavailable,
+    }
 }
 
 #[cfg(test)]
@@ -3092,7 +3111,10 @@ mod tests {
             bound_control_stop(&document, &|| false),
             BoundControl::PeerUpgrade
         ));
-        assert!(!connector_health(&discovery));
+        assert!(matches!(
+            connector_health(&discovery),
+            ConnectorHealth::PeerUpgrade
+        ));
         assert_eq!(
             connector_close_session(
                 &discovery,

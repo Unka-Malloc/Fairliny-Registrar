@@ -165,8 +165,12 @@ const HOLDER_LOCK_FILE: &str = "holder.lock";
 
 /// What the lease file's holder record says.
 enum HolderRecord {
-    /// No record — a generation that predates holder records.
-    Absent,
+    /// Readable bytes that are no record — an incompatible version or a
+    /// truncated write. A generation that predates records never takes
+    /// the record lease, so under a held record lease a live writer owns
+    /// these bytes and will never repair them: a permanent condition,
+    /// never a starting claim.
+    Malformed,
     /// A record-protocol holder still starting: it owns the lease but
     /// has not yet declared the generation it will publish.
     Claiming,
@@ -180,7 +184,7 @@ enum HolderRecord {
 fn lease_holder_record(text: &str) -> HolderRecord {
     let mut lines = text.lines();
     if lines.next() != Some(LEASE_RECORD_VERSION) {
-        return HolderRecord::Absent;
+        return HolderRecord::Malformed;
     }
     let generation = lines.next().unwrap_or_default();
     if generation == "-" {
@@ -188,7 +192,7 @@ fn lease_holder_record(text: &str) -> HolderRecord {
     }
     let endpoint = lines.next().unwrap_or_default();
     if generation.is_empty() || endpoint.is_empty() {
-        return HolderRecord::Absent;
+        return HolderRecord::Malformed;
     }
     HolderRecord::Serving {
         generation: generation.to_owned(),
@@ -266,7 +270,11 @@ fn declare_lease_holder(root: &Path, generation: &str, endpoint: &str) -> Result
 /// holder's residue, or one a pre-record claimant inherited — is
 /// reclaimed under the marker, never read. A held lease with no valid
 /// record is a generation that predates records — present but
-/// unverifiable, never evidence a credential may cross on.
+/// unverifiable, never evidence a credential may cross on. A record a
+/// live writer owns but no reader can admit is not a generation that
+/// predates records at all: it is a permanent state-root failure and
+/// reports inconclusive, never the successor's window `Other` lends a
+/// wait.
 /// What a service-lease try-lock outcome proves: a granted lock means
 /// the slot is free and `None` means the refusal is verified
 /// contention — the lease is held. Any other lock error determines
@@ -354,6 +362,11 @@ fn service_lease_evidence(generation: Option<&str>, endpoint: &str) -> transport
                 } if Some(holder.as_str()) == generation && held == endpoint => {
                     HolderEvidence::Unknown
                 }
+                // A live writer owns the record lease, so bytes that are
+                // no record are a permanent state-root failure the
+                // holder will never repair — inconclusive evidence, not
+                // a successor's window a wait can outlive.
+                HolderRecord::Malformed => HolderEvidence::Inconclusive,
                 _ => HolderEvidence::Other,
             }
         }
@@ -733,15 +746,24 @@ fn clean_stale_foreign_discovery() {
         let _ = fs::remove_file(path);
     }
 }
+/// The published document's readiness verdict, kept whole so a peer
+/// that proves the generation but predates bound exchanges — live, yet
+/// unable to carry this binary's requests — can be told apart from an
+/// ordinary not-yet-ready instead of reading as a startup window.
+fn service_readiness() -> transport::ConnectorHealth {
+    let Some(document) = current() else {
+        return transport::ConnectorHealth::Unavailable;
+    };
+    let Some((caller, _)) = document.tokens.iter().next() else {
+        return transport::ConnectorHealth::Unavailable;
+    };
+    transport::load_connector_discovery(caller)
+        .map(|discovery| transport::connector_health(&discovery))
+        .unwrap_or(transport::ConnectorHealth::Unavailable)
+}
+
 fn status() -> Value {
-    let running = current().is_some_and(|document| {
-        let Some((caller, _)) = document.tokens.iter().next() else {
-            return false;
-        };
-        transport::load_connector_discovery(caller)
-            .ok()
-            .is_some_and(|discovery| transport::connector_health(&discovery))
-    });
+    let running = matches!(service_readiness(), transport::ConnectorHealth::Ready);
     json!({"service":"flr","state":if running {"running"} else {"stopped"}})
 }
 /// Whether a refused try-lock is lease contention on this platform. fs2
@@ -924,6 +946,14 @@ fn start(config: &Path) -> Result<Value> {
     if status()["state"] == "running" {
         return Ok(status());
     }
+    // A peer that proves the published generation but closes the proven
+    // socket predates this binary's bound exchanges: readiness can never
+    // accept it, the valid document never turns foreign, and it keeps
+    // the slot — so the upgrade verdict surfaces now instead of spawning
+    // a child that can only die on the same held lease.
+    if matches!(service_readiness(), transport::ConnectorHealth::PeerUpgrade) {
+        return Err(peer_upgrade_error());
+    }
     // A holder whose discovery this binary cannot admit will never
     // publish a readable document — and a spawned child could never take
     // its lease either — so the upgrade verdict surfaces now instead of
@@ -960,6 +990,12 @@ fn start(config: &Path) -> Result<Value> {
                 Some(true) => {}
                 Some(false) => return Err(anyhow!("mcp_start_failed")),
                 None => return Err(evidence_unavailable_error()),
+            }
+            // The child died on a slot a closing-socket peer still
+            // holds: the same upgrade verdict as before the spawn, not
+            // another wait on the valid document it can never move.
+            if matches!(service_readiness(), transport::ConnectorHealth::PeerUpgrade) {
+                return Err(peer_upgrade_error());
             }
             match foreign_document_verdict() {
                 ForeignVerdict::Upgrade => return Err(peer_upgrade_error()),
@@ -1796,6 +1832,50 @@ mod tests {
             }
         });
         (port, stops, halt, handle)
+    }
+
+    /// A peer on the previous socket contract: it answers the peer
+    /// challenge correctly but closes the connection with its reply —
+    /// the shape a generation that predates bound exchanges leaves live
+    /// on the port. `halt` releases the fixture once the test ends.
+    fn proving_closing_service(peer_key: &str) -> (u16, Arc<AtomicBool>, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let port = listener.local_addr().expect("address").port();
+        let halt = Arc::new(AtomicBool::new(false));
+        let handle = thread::spawn({
+            let peer_key = peer_key.to_owned();
+            let halt = Arc::clone(&halt);
+            move || {
+                while !halt.load(Ordering::SeqCst) {
+                    let mut stream = match listener.accept() {
+                        Ok((stream, _)) => stream,
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(5));
+                            continue;
+                        }
+                        Err(_) => break,
+                    };
+                    stream.set_nonblocking(false).expect("blocking stream");
+                    let Some(head) = read_request_head(&mut stream) else {
+                        continue;
+                    };
+                    let challenge = head
+                        .split("x-flr-peer-challenge: ")
+                        .nth(1)
+                        .and_then(|rest| rest.split("\r\n").next())
+                        .unwrap_or_default()
+                        .to_owned();
+                    let proof = transport::peer_proof(&peer_key, &challenge);
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{proof}",
+                        proof.len()
+                    );
+                }
+            }
+        });
+        (port, halt, handle)
     }
 
     /// A proving endpoint that exits after `requests` connections: the
@@ -3686,6 +3766,124 @@ mod tests {
             error.starts_with("flr_service_evidence_unavailable"),
             "start surfaces the failed evidence read, got: {error}"
         );
+    }
+
+    /// A peer that answers the peer challenge but closes its socket
+    /// afterwards is a live older generation readiness can never
+    /// accept: the document stays valid, the slot stays held, and the
+    /// foreign classifier stays pending on both — so `service start`
+    /// surfaces the upgrade requirement rather than spawning a child
+    /// that can only die on the held lease and waiting forever.
+    #[test]
+    fn a_peer_that_closes_the_proven_socket_needs_upgrade() {
+        let _serial = private_state::STATE_ROOT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let root = state_root("start-closing-peer");
+        let peer_key = "c".repeat(64);
+        let (port, halt, server) = proving_closing_service(&peer_key);
+        publish(&root, &fixture_document(port));
+        let _lease = hold_lease(&root);
+        assert!(
+            matches!(service_readiness(), transport::ConnectorHealth::PeerUpgrade),
+            "readiness preserves the proven peer's upgrade verdict"
+        );
+
+        let config = root.join("services.toml");
+        fs::write(&config, b"").expect("config");
+        let outcome = thread::spawn(move || start(&config));
+        for _ in 0..200 {
+            if outcome.is_finished() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        let error = outcome
+            .join()
+            .expect("start thread")
+            .expect_err("a closing peer must not hang the start")
+            .to_string();
+        assert!(
+            error.starts_with("flr_service_peer_upgrade"),
+            "start surfaces the upgrade requirement, got: {error}"
+        );
+
+        halt.store(true, Ordering::SeqCst);
+        server.join().expect("fixture server");
+        private_state::clear_state_root_override();
+        fs::remove_dir_all(&root).expect("cleanup");
+    }
+
+    /// A holder record a live writer owns but no reader can admit — an
+    /// incompatible version or a truncated write — is unavailable
+    /// evidence, never a successor's pre-publication window: the peer
+    /// keeps serving its incompatible document and the malformed record
+    /// is never rewritten, so the lease probe, the verdict and both
+    /// commands surface the failed read instead of waiting on a
+    /// publication that cannot arrive.
+    #[test]
+    fn a_malformed_holder_record_is_unavailable_evidence() {
+        let _serial = private_state::STATE_ROOT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let root = state_root("foreign-malformed-record");
+        // The live peer that keeps serving the incompatible document —
+        // indistinguishable from the real boundary — while its record
+        // under the held record lease is bytes no reader admits.
+        let (port, _accepts, _bearers, halt, server) = legacy_boundary(
+            Duration::ZERO,
+            CredentialGate::Exact(legacy_bearer()),
+            "204 No Content",
+        );
+        publish_legacy(&root, port);
+        let _lease = hold_lease(&root);
+        let _record = holder_lease(&root).expect("record lease");
+        fs::write(root.join(HOLDER_RECORD_FILE), b"flr.holder.v9\n").expect("malformed record");
+
+        assert!(
+            matches!(
+                service_lease_evidence(Some("a".repeat(32).as_str()), &fixture_endpoint(port)),
+                transport::HolderEvidence::Inconclusive
+            ),
+            "a malformed record under a live writer is inconclusive, not a successor's window"
+        );
+        assert!(
+            matches!(foreign_document_verdict(), ForeignVerdict::Inconclusive),
+            "the verdict surfaces the unreadable record, not a pending wait"
+        );
+
+        let outcome = thread::spawn(stop);
+        for _ in 0..200 {
+            if outcome.is_finished() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        let error = outcome
+            .join()
+            .expect("stop thread")
+            .expect_err("stop cannot wait on a malformed record")
+            .to_string();
+        assert!(
+            error.starts_with("flr_service_evidence_unavailable"),
+            "stop surfaces the failed evidence read, got: {error}"
+        );
+
+        // `start` answers the same failure before any child is spawned.
+        let config = root.join("services.toml");
+        fs::write(&config, b"").expect("config");
+        let error = start(&config)
+            .expect_err("start cannot wait on a malformed record")
+            .to_string();
+        assert!(
+            error.starts_with("flr_service_evidence_unavailable"),
+            "start surfaces the failed evidence read, got: {error}"
+        );
+
+        halt.store(true, Ordering::SeqCst);
+        server.join().expect("fixture server");
+        private_state::clear_state_root_override();
+        fs::remove_dir_all(&root).expect("cleanup");
     }
 
     /// A record is nobody's the moment its owner releases the record
