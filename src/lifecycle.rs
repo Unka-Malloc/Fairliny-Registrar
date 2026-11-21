@@ -97,6 +97,15 @@ fn status() -> Value {
     });
     json!({"service":"flr","state":if running {"running"} else {"stopped"}})
 }
+/// Whether a refused try-lock is lease contention on this platform. fs2
+/// reports contention as the raw OS error — `EWOULDBLOCK` on unix,
+/// `ERROR_LOCK_VIOLATION` on Windows — and not every platform maps it to
+/// `ErrorKind::WouldBlock`, so the raw error is compared against fs2's own
+/// contended error rather than relying on the kind alone.
+fn lock_contended(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::WouldBlock
+        || error.raw_os_error() == fs2::lock_contended_error().raw_os_error()
+}
 fn service_lease_held() -> bool {
     let Ok(root) = private_state::state_root_read_only() else {
         return false;
@@ -110,7 +119,7 @@ fn service_lease_held() -> bool {
     };
     match lease.try_lock_exclusive() {
         Ok(()) => false,
-        Err(error) => error.kind() == std::io::ErrorKind::WouldBlock,
+        Err(error) => lock_contended(&error),
     }
 }
 fn clean_stale_generation(generation: &str) {
@@ -184,25 +193,37 @@ fn start(config: &Path) -> Result<Value> {
         thread::sleep(Duration::from_millis(25));
     }
 }
+/// One control-stop exchange: the request is fixed and the reply needs
+/// only its status code. The proven peer may drain before answering, so
+/// the wait itself carries no deadline — the bound lives on the
+/// generation proof that precedes this exchange. `None` is a dead
+/// transport or an unreadable answer, both of which the caller resolves
+/// through the lease/stale rules.
+fn control_stop(port: u16, control_token: &str) -> Option<u16> {
+    let request = format!(
+        "POST /control/stop HTTP/1.1\r\nhost: 127.0.0.1:{port}\r\nauthorization: Bearer {control_token}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+    );
+    transport::control_exchange(port, &request, None).map(|(status, _)| status)
+}
+
 fn stop() -> Result<Value> {
-    // Direct connection only: the control token is a credential, so no
-    // environment proxy may ever carry this exchange.
-    let agent = ureq::AgentBuilder::new()
-        .redirects(0)
-        .try_proxy_from_env(false)
-        .timeout_connect(Duration::from_secs(2))
-        .build();
+    // Wait for the owned generation to publish, then pin the exchange to
+    // it: a refused stop is owed to the generation that refused it, never
+    // retargeted at a replacement that acquired the state root later.
     let document = loop {
-        let Some(document) = current() else {
-            if !service_lease_held() {
-                return Ok(status());
-            }
+        match current() {
+            Some(document) => break document,
+            None if !service_lease_held() => return Ok(status()),
             // A service may hold its process lease while its listener is
             // starting and before it publishes discovery. Keep waiting for
             // the owned generation to become addressable or to exit.
-            thread::sleep(Duration::from_millis(25));
-            continue;
-        };
+            None => thread::sleep(Duration::from_millis(25)),
+        }
+    };
+    let Some(port) = transport::control_port(&document.endpoint) else {
+        return Err(anyhow!("mcp_state_invalid"));
+    };
+    loop {
         // The lease is the liveness oracle: check it before contacting
         // what a possibly stale document names. A generation that already
         // exited abandoned its port to any squatter, and no exchange is
@@ -211,32 +232,50 @@ fn stop() -> Result<Value> {
             clean_stale_generation(&document.generation);
             return Ok(status());
         }
-        let endpoint = document
-            .endpoint
-            .strip_suffix("/mcp")
-            .ok_or_else(|| anyhow!("mcp_state_invalid"))?;
+        // Discovery naming another generation means the pinned one already
+        // exited and a successor owns the state root: the pending stop
+        // completes here — it must never be redirected at the successor.
+        if current().is_some_and(|now| now.generation != document.generation) {
+            return Ok(status());
+        }
         // Prove the generation before the control token crosses: a peer
         // that inherited the abandoned port answers nothing or answers
         // wrong, and must never see the credential. A proof refusal is
         // resynced through the same lease/stale rules as a transport
         // failure — the token only goes to a peer that answered.
-        if !transport::prove_service_generation(&agent, &document.endpoint, &document.peer_key) {
-            if !service_lease_held() {
-                clean_stale_generation(&document.generation);
-                return Ok(status());
-            }
+        if !transport::prove_service_generation(&document.endpoint, &document.peer_key) {
             thread::sleep(Duration::from_millis(25));
             continue;
         }
-        match agent
-            .post(&format!("{endpoint}/control/stop"))
-            .set(
-                "authorization",
-                &format!("Bearer {}", document.control_token),
-            )
-            .send_bytes(&[])
-        {
-            Ok(response) if response.status() == 202 => break document,
+        match control_stop(port, &document.control_token) {
+            Some(202) => break,
+            // The proven peer refused the credential. That refusal is
+            // final the moment the generation is confirmed unmoved — a
+            // service's control token is fixed for its lifetime, so the
+            // same exchange can only ever earn the same answer. Re-prove
+            // on a fresh challenge before surfacing it: a 401 from a peer
+            // that no longer proves as this generation is a foreign
+            // answer, not the service's verdict.
+            Some(401) => {
+                if !service_lease_held() {
+                    clean_stale_generation(&document.generation);
+                    return Ok(status());
+                }
+                match current() {
+                    Some(now) if now.generation != document.generation => {
+                        return Ok(status());
+                    }
+                    Some(_)
+                        if transport::prove_service_generation(
+                            &document.endpoint,
+                            &document.peer_key,
+                        ) =>
+                    {
+                        return Err(anyhow!("mcp_stop_unauthorized"));
+                    }
+                    _ => thread::sleep(Duration::from_millis(25)),
+                }
+            }
             // Any other outcome — a dead transport or a refused status —
             // is not evidence the generation exited: the proven peer
             // answers this well-formed stop only with 202, so a non-202 is
@@ -247,10 +286,13 @@ fn stop() -> Result<Value> {
                     clean_stale_generation(&document.generation);
                     return Ok(status());
                 }
+                if current().is_some_and(|now| now.generation != document.generation) {
+                    return Ok(status());
+                }
                 thread::sleep(Duration::from_millis(25));
             }
         }
-    };
+    }
     // Drain acknowledged protocol calls, without an arbitrary task deadline.
     while current().is_some_and(|value| value.generation == document.generation) {
         if !service_lease_held() {
@@ -314,6 +356,7 @@ pub fn execute(action: &str, config: Option<&Path>) -> Result<Value> {
 mod tests {
     use super::*;
     use std::{
+        io::Write,
         net::TcpListener,
         sync::{
             Arc,
@@ -576,6 +619,238 @@ mod tests {
             16 * 1024,
         )
         .expect("publish discovery");
+    }
+
+    /// A minimal stand-in service: answers the peer challenge with the
+    /// published key and replies to every `/control/stop` with
+    /// `stop_status`. `stops` counts the stop requests it saw; `halt`
+    /// releases the fixture once the test ends.
+    fn proving_service(
+        peer_key: &str,
+        stop_status: &'static str,
+    ) -> (
+        u16,
+        Arc<AtomicUsize>,
+        Arc<AtomicBool>,
+        thread::JoinHandle<()>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let port = listener.local_addr().expect("address").port();
+        let stops = Arc::new(AtomicUsize::new(0));
+        let halt = Arc::new(AtomicBool::new(false));
+        let handle = thread::spawn({
+            let peer_key = peer_key.to_owned();
+            let stops = Arc::clone(&stops);
+            let halt = Arc::clone(&halt);
+            move || {
+                while !halt.load(Ordering::SeqCst) {
+                    let mut stream = match listener.accept() {
+                        Ok((stream, _)) => stream,
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(5));
+                            continue;
+                        }
+                        Err(_) => break,
+                    };
+                    let mut head = Vec::new();
+                    let mut buffer = [0u8; 4096];
+                    while !head.windows(4).any(|window| window == b"\r\n\r\n") {
+                        match stream.read(&mut buffer) {
+                            Ok(0) | Err(_) => break,
+                            Ok(count) => head.extend_from_slice(&buffer[..count]),
+                        }
+                    }
+                    let head = String::from_utf8_lossy(&head).into_owned();
+                    let mut lines = head.split("\r\n");
+                    let mut request = lines.next().unwrap_or_default().split(' ');
+                    let (method, path) = (
+                        request.next().unwrap_or_default(),
+                        request.next().unwrap_or_default(),
+                    );
+                    let (status, body) = match (method, path) {
+                        ("GET", "/control/peer") => {
+                            let challenge = lines
+                                .find_map(|line| line.strip_prefix("x-flr-peer-challenge: "))
+                                .unwrap_or_default()
+                                .to_owned();
+                            ("200 OK", transport::peer_proof(&peer_key, &challenge))
+                        }
+                        ("POST", "/control/stop") => {
+                            stops.fetch_add(1, Ordering::SeqCst);
+                            (stop_status, String::new())
+                        }
+                        _ => ("404 Not Found", String::new()),
+                    };
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                }
+            }
+        });
+        (port, stops, halt, handle)
+    }
+
+    /// The lease the fixture holds on the state root's `service.lock`,
+    /// exactly as a live serve process would hold it.
+    fn hold_lease(root: &Path) -> fs::File {
+        let lease = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(root.join("service.lock"))
+            .expect("lease file");
+        lease
+            .try_lock_exclusive()
+            .expect("the fixture holds the lease");
+        lease
+    }
+
+    /// A contended try-lock must classify as contention on every platform:
+    /// fs2 reports it as the raw OS error (`ERROR_LOCK_VIOLATION` on
+    /// Windows does not map to `WouldBlock`), so the held check compares
+    /// raw errors against `fs2::lock_contended_error`.
+    #[test]
+    fn a_contended_lease_is_classified_held() {
+        let (root, _) = fixture("contend", b"");
+        let lock = root.join("service.lock");
+        let held = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock)
+            .expect("lease file");
+        held.try_lock_exclusive().expect("first holder wins");
+        let challenger = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock)
+            .expect("challenger");
+        let error = challenger
+            .try_lock_exclusive()
+            .expect_err("the held lease refuses a second lock");
+        assert!(
+            lock_contended(&error),
+            "lease contention must read as held on every platform"
+        );
+        fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    /// A refused stop stays pinned to the generation that refused it: when
+    /// that generation exits and a successor acquires the state root and
+    /// publishes its own discovery, the pending stop completes rather than
+    /// being redirected at the successor's endpoint.
+    #[test]
+    fn a_refused_stop_is_never_redirected_at_a_successor() {
+        let _serial = private_state::STATE_ROOT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let root = state_root("stop-pinned");
+        let peer_key = "c".repeat(64);
+        let (port_a, stops_a, halt_a, server_a) =
+            proving_service(&peer_key, "503 Service Unavailable");
+        publish(&root, &fixture_document(port_a));
+        let lease = hold_lease(&root);
+
+        let outcome = thread::spawn(stop);
+        for _ in 0..400 {
+            if stops_a.load(Ordering::SeqCst) > 0 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            stops_a.load(Ordering::SeqCst) > 0,
+            "the pinned generation was asked and refused"
+        );
+
+        // The pinned generation exits; a successor acquires the state-root
+        // lease and publishes its own discovery under a new generation.
+        let (port_b, stops_b, halt_b, server_b) =
+            proving_service(&peer_key, "503 Service Unavailable");
+        let mut successor = fixture_document(port_b);
+        successor.generation = "b".repeat(32);
+        publish(&root, &successor);
+
+        for _ in 0..400 {
+            if outcome.is_finished() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            outcome.is_finished(),
+            "stop completes once discovery advances to the successor"
+        );
+        let value = outcome
+            .join()
+            .expect("stop thread")
+            .expect("the successor's arrival resolves the pinned stop");
+        assert_eq!(value["state"], "stopped");
+        assert_eq!(
+            stops_b.load(Ordering::SeqCst),
+            0,
+            "the pending stop was never redirected at the successor"
+        );
+
+        drop(lease);
+        halt_a.store(true, Ordering::SeqCst);
+        halt_b.store(true, Ordering::SeqCst);
+        server_a.join().expect("predecessor fixture");
+        server_b.join().expect("successor fixture");
+        private_state::clear_state_root_override();
+        fs::remove_dir_all(&root).expect("cleanup");
+    }
+
+    /// A proven peer's 401 on the control token is a stable verdict, not a
+    /// transient: with the lease still held, the same generation still
+    /// published and still proving itself, retrying the same credential can
+    /// only refuse again — stop surfaces the authorization failure instead
+    /// of looping forever.
+    #[test]
+    fn a_rejected_control_token_surfaces_instead_of_retrying() {
+        let _serial = private_state::STATE_ROOT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let root = state_root("stop-unauthorized");
+        // The fixture proves the published peer key but its in-memory
+        // control token differs from the published one — discovery keeps
+        // the right key with a wrong credential, so every stop earns 401.
+        let (port, stops, halt, server) = proving_service(&"c".repeat(64), "401 Unauthorized");
+        publish(&root, &fixture_document(port));
+        let lease = hold_lease(&root);
+
+        let outcome = thread::spawn(stop);
+        for _ in 0..400 {
+            if outcome.is_finished() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            outcome.is_finished(),
+            "a stable credential refusal must surface, not retry forever"
+        );
+        let error = outcome
+            .join()
+            .expect("stop thread")
+            .expect_err("the refused credential fails");
+        assert_eq!(error.to_string(), "mcp_stop_unauthorized");
+        assert_eq!(
+            stops.load(Ordering::SeqCst),
+            1,
+            "the refused credential was never retried"
+        );
+
+        drop(lease);
+        halt.store(true, Ordering::SeqCst);
+        server.join().expect("fixture server");
+        private_state::clear_state_root_override();
+        fs::remove_dir_all(&root).expect("cleanup");
     }
 
     /// A generation that already exited leaves its port to any squatter:

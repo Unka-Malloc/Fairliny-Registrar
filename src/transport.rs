@@ -1126,6 +1126,69 @@ pub(crate) fn peer_proof(peer_key: &str, challenge: &str) -> String {
     hex_encode(&hmac_sha256(&hex_decode(peer_key), &hex_decode(challenge)))
 }
 
+/// The numeric-loopback port a published endpoint names, or none when the
+/// endpoint is not the loopback shape the service publishes.
+pub(crate) fn control_port(endpoint: &str) -> Option<u16> {
+    endpoint
+        .strip_suffix("/mcp")?
+        .strip_prefix("http://127.0.0.1:")?
+        .parse()
+        .ok()
+}
+
+/// One control-plane exchange on a bare socket: a fixed request and a
+/// reply whose head and body stay small enough to buffer whole. Control
+/// exchanges never pool connections — a one-shot call carries no
+/// idle-connection bookkeeping between the peer's answer and the code
+/// waiting on it, and a bare socket is direct by construction so no
+/// environment proxy can ever interpose on a credential crossing it.
+/// `read_bound` is a total bound across the whole response, refreshed
+/// before each read so a trickling peer still expires on the same
+/// deadline; `None` leaves the wait to the caller's own semantics.
+/// `None` out is a dead transport or an unreadable answer.
+pub(crate) fn control_exchange(
+    port: u16,
+    request: &str,
+    read_bound: Option<Duration>,
+) -> Option<(u16, Vec<u8>)> {
+    let mut stream = TcpStream::connect_timeout(
+        &SocketAddr::from(([127, 0, 0, 1], port)),
+        Duration::from_secs(2),
+    )
+    .ok()?;
+    let deadline = read_bound.map(|bound| Instant::now() + bound);
+    stream.write_all(request.as_bytes()).ok()?;
+    let mut received = Vec::with_capacity(512);
+    let mut buffer = [0_u8; 2048];
+    loop {
+        if let Some(deadline) = deadline {
+            let remaining = deadline
+                .checked_duration_since(Instant::now())
+                .filter(|remaining| !remaining.is_zero())?;
+            stream.set_read_timeout(Some(remaining)).ok()?;
+        }
+        let count = match stream.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(count) => count,
+            Err(_) => return None,
+        };
+        received.extend_from_slice(&buffer[..count]);
+        if received.len() > MAX_HTTP_HEADER_BYTES {
+            return None;
+        }
+    }
+    let head_end = received
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .map(|position| position + 4)?;
+    let status = String::from_utf8_lossy(&received[..head_end])
+        .split_whitespace()
+        .nth(1)
+        .and_then(|code| code.parse().ok())?;
+    received.drain(..head_end);
+    Some((status, received))
+}
+
 /// Prove the endpoint still belongs to the generation this discovery names,
 /// before any Bearer, caller context or MCP payload crosses. A substituted
 /// listener holding only the abandoned port cannot answer a fresh
@@ -1133,26 +1196,17 @@ pub(crate) fn peer_proof(peer_key: &str, challenge: &str) -> String {
 /// rather than after confidential material already left — and a listener
 /// that accepts but never answers fails on the proof's own bound rather
 /// than suspending the caller inside the exchange.
-pub(crate) fn prove_service_generation(
-    agent: &ureq::Agent,
-    endpoint: &str,
-    peer_key: &str,
-) -> bool {
-    let Some(base) = endpoint.strip_suffix("/mcp") else {
+pub(crate) fn prove_service_generation(endpoint: &str, peer_key: &str) -> bool {
+    let Some(port) = control_port(endpoint) else {
         return false;
     };
     let challenge = uuid::Uuid::new_v4().simple().to_string();
-    agent
-        .get(&format!("{base}/control/peer"))
-        .set("x-flr-peer-challenge", &challenge)
-        .timeout(PEER_PROOF_TIMEOUT)
-        .call()
-        .ok()
-        .and_then(|response| {
-            (response.status() == 200)
-                .then(|| response.into_string().ok())
-                .flatten()
-        })
+    let request = format!(
+        "GET /control/peer HTTP/1.1\r\nhost: 127.0.0.1:{port}\r\nx-flr-peer-challenge: {challenge}\r\nconnection: close\r\n\r\n"
+    );
+    control_exchange(port, &request, Some(PEER_PROOF_TIMEOUT))
+        .filter(|(status, _)| *status == 200)
+        .and_then(|(_, body)| String::from_utf8(body).ok())
         .is_some_and(|proof| constant_time_eq(proof.trim(), &peer_proof(peer_key, &challenge)))
 }
 
@@ -1386,7 +1440,7 @@ fn exchange(
         builder = builder.timeout_write(write);
     }
     let agent = builder.build();
-    if !prove_service_generation(&agent, &discovery.endpoint, &discovery.peer_key) {
+    if !prove_service_generation(&discovery.endpoint, &discovery.peer_key) {
         return Err(ExchangeFailure::StalePeer);
     }
     let mut request = agent
@@ -1500,26 +1554,18 @@ pub fn connector_exchange(
 }
 
 pub fn connector_close_session(discovery: &ConnectorDiscovery, session_id: &str) -> Result<()> {
-    let agent = ureq::AgentBuilder::new()
-        .redirects(0)
-        .try_proxy_from_env(false)
-        .timeout_connect(Duration::from_secs(2))
-        .timeout_read(Duration::from_secs(3))
-        .timeout_write(Duration::from_secs(3))
-        .build();
-    if !prove_service_generation(&agent, &discovery.endpoint, &discovery.peer_key) {
+    let Some(port) = control_port(&discovery.endpoint) else {
+        return Err(anyhow!("flr_connector_close_failed"));
+    };
+    if !prove_service_generation(&discovery.endpoint, &discovery.peer_key) {
         return Err(anyhow!("flr_connector_close_failed"));
     }
-    let response = agent
-        .delete(&discovery.endpoint)
-        .set(
-            "authorization",
-            &format!("Bearer {}", discovery.bearer_token),
-        )
-        .set("mcp-session-id", session_id)
-        .call();
-    match response {
-        Ok(response) if response.status() == 204 => Ok(()),
+    let request = format!(
+        "DELETE /mcp HTTP/1.1\r\nhost: 127.0.0.1:{port}\r\nauthorization: Bearer {}\r\nmcp-session-id: {session_id}\r\nconnection: close\r\n\r\n",
+        discovery.bearer_token
+    );
+    match control_exchange(port, &request, Some(Duration::from_secs(3))) {
+        Some((204, _)) => Ok(()),
         _ => Err(anyhow!("flr_connector_close_failed")),
     }
 }
@@ -1567,26 +1613,18 @@ fn valid_context_header(value: &str) -> bool {
 /// Readiness observes transport only; no tool invocation or backend probe
 /// runs.
 pub fn connector_health(discovery: &ConnectorDiscovery) -> bool {
-    let Some(endpoint) = discovery.endpoint.strip_suffix("/mcp") else {
+    let Some(port) = control_port(&discovery.endpoint) else {
         return false;
     };
-    let agent = ureq::AgentBuilder::new()
-        .redirects(0)
-        .try_proxy_from_env(false)
-        .timeout_connect(Duration::from_secs(2))
-        .timeout_read(Duration::from_secs(2))
-        .build();
-    if !prove_service_generation(&agent, &discovery.endpoint, &discovery.peer_key) {
+    if !prove_service_generation(&discovery.endpoint, &discovery.peer_key) {
         return false;
     }
-    agent
-        .get(&format!("{endpoint}/health"))
-        .set(
-            "authorization",
-            &format!("Bearer {}", discovery.bearer_token),
-        )
-        .call()
-        .is_ok_and(|response| response.status() == 204)
+    let request = format!(
+        "GET /health HTTP/1.1\r\nhost: 127.0.0.1:{port}\r\nauthorization: Bearer {}\r\nconnection: close\r\n\r\n",
+        discovery.bearer_token
+    );
+    control_exchange(port, &request, Some(Duration::from_secs(2)))
+        .is_some_and(|(status, _)| status == 204)
 }
 
 #[cfg(test)]
