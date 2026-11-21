@@ -1628,7 +1628,7 @@ pub(crate) fn read_discovery(path: &Path) -> Result<DiscoveryDocument> {
     Ok(document)
 }
 
-fn valid_discovery_document(document: &DiscoveryDocument) -> bool {
+pub(crate) fn valid_discovery_document(document: &DiscoveryDocument) -> bool {
     let port = document
         .endpoint
         .strip_prefix("http://127.0.0.1:")

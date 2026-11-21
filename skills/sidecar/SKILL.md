@@ -84,4 +84,7 @@ so a cancel reaches the backend while an ordinary call is still running.
 `presets/subagents.toml` is the reference registration: a host's five
 admitted tools, its caller set, its child protocol and its control
 reservation — copy the shape, keep your own `callers` honest, mark
-`effect = true` on effect-bearing tools.
+`effect = true` on effect-bearing tools. Presets ship registrations, not
+backend binaries: install the host's adapter so `service.backend.program`
+resolves (PATH lookup or an absolute path) before `service start`.
+`flr-stub-backend` is a compatible echo stand-in for a smoke run.

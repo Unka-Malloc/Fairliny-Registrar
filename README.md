@@ -51,9 +51,10 @@ flr connector --caller <provider>                 # stdio bridge for a caller
   pairs for deduplication. `retrieval_registration(name, version,
   callers)` mounts it as an ordinary registration — `text_search` ranks
   a per-call `documents` collection (`keyword` or `hybrid` mode),
-  `text_similarity` scores a `left`/`right` pair or every pair of a
-  small collection — pure functions over the call payload, bounded and
-  non-effect, admitted under the host's own caller allowlist.
+  `text_similarity` scores a `left`/`right` pair or the ranked pair
+  triangle of a ≤64-slice collection, paged with `limit`/`offset` —
+  pure functions over the call payload, bounded and non-effect, admitted
+  under the host's own caller allowlist.
 - **Collision = startup error** — two registrations declaring the same tool
   name refuse the whole config before anything serves. Never first-come-wins.
 - **Backends** — `NativeBackend` pools child processes speaking a bounded

@@ -59,9 +59,9 @@ pub use registry::{CallerContext, ContextField, Registration, Registry, ToolSpec
 pub use search::{
     DEFAULT_PROJECTION_LIMIT, DEFAULT_SEARCH_LIMIT, MAX_RETRIEVAL_DOCUMENT_BYTES,
     MAX_RETRIEVAL_DOCUMENTS, MAX_RETRIEVAL_TOTAL_BYTES, MAX_SEARCH_LIMIT, MAX_SEARCH_QUERY_BYTES,
-    MAX_SIMILARITY_DOCUMENTS, MAX_SIMILARITY_PAIRS, ScoredMatch, SearchResults, TEXT_SEARCH_TOOL,
-    TEXT_SIMILARITY_TOOL, TextIndex, TextSlice, ToolMatch, ToolProjection, ToolSearchIndex,
-    retrieval_registration, semantic_similarity,
+    MAX_SIMILARITY_DOCUMENTS, MAX_SIMILARITY_PAIRS, MAX_SIMILARITY_TOTAL_PAIRS, ScoredMatch,
+    SearchResults, TEXT_SEARCH_TOOL, TEXT_SIMILARITY_TOOL, TextIndex, TextSlice, ToolMatch,
+    ToolProjection, ToolSearchIndex, retrieval_registration, semantic_similarity,
 };
 pub use server::*;
 pub use wire::*;
