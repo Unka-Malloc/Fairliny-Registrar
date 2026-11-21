@@ -1512,15 +1512,12 @@ pub(crate) enum EndpointContract {
 
 /// What the state root can prove about the service lease holder —
 /// evidence the probed listener cannot influence. The holder declares
-/// its own generation and endpoint in the lease file under the
-/// maintenance marker, so a record read under contention belongs to
-/// whoever holds the lease.
+/// its own generation and endpoint in the record file under the
+/// maintenance marker, so a record read under the marker belongs to a
+/// lease a live writer still holds — never proven to be the slot's
+/// current owner, since a departed hold lingers past the handoff.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum HolderEvidence {
-    /// The holder's record names the document's own generation and
-    /// endpoint: the document's publisher is the lease holder, and only
-    /// now may a document credential cross to the endpoint.
-    Bound,
     /// The lease is held under a record naming another generation — or
     /// a claim still starting: a successor's pre-publication window,
     /// where the document is a stale leftover.
@@ -1601,7 +1598,7 @@ pub(crate) fn endpoint_contract(
                 .is_some_and(|(proof, peer_key)| {
                     constant_time_eq(proof, &peer_proof(peer_key, &challenge))
                 });
-            if owned && matches!(holder(), HolderEvidence::Bound | HolderEvidence::Unknown) {
+            if owned && matches!(holder(), HolderEvidence::Unknown) {
                 EndpointContract::Owned
             } else {
                 EndpointContract::Indeterminate
@@ -1624,9 +1621,7 @@ pub(crate) fn endpoint_contract(
         // — or one still claiming — is a successor's window,
         // indeterminate.
         401 => match holder() {
-            HolderEvidence::Bound | HolderEvidence::Unknown if foreign_host_gate(port) => {
-                EndpointContract::UnverifiedPeer
-            }
+            HolderEvidence::Unknown if foreign_host_gate(port) => EndpointContract::UnverifiedPeer,
             _ => EndpointContract::Indeterminate,
         },
         _ => EndpointContract::Indeterminate,
