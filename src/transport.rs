@@ -1463,6 +1463,71 @@ pub(crate) fn control_exchange(
     }
 }
 
+/// What a fresh generation challenge proved about the endpoint — the
+/// follow-up probe a verdict's revalidation runs on, where the bare bool
+/// cannot tell a departed peer from a slow one.
+pub(crate) enum PeerProof {
+    /// The endpoint answered the challenge as this generation: the peer
+    /// that published the document is live on its own port.
+    Proven,
+    /// The endpoint is conclusively not this generation's: nothing
+    /// listens, or a listener answered and not with this generation's
+    /// proof — a port the peer owns cannot be answered by anyone else,
+    /// so the peer left it to whatever holds the slot now.
+    Absent,
+    /// No conclusive answer came back — a stalled, timed-out or broken
+    /// exchange. Silence is not evidence the peer left: a live holder
+    /// can stall on a follow-up while it still owns the slot and keeps
+    /// serving.
+    Unanswered,
+}
+
+/// The generation proof as a verdict's revalidation needs it: a fresh
+/// challenge the peer must answer as this generation, classified so a
+/// verdict can require positive evidence — a departed endpoint or a
+/// successor's claim — before it reports a stop the peer never gave.
+/// `Unanswered` covers every outcome where the challenge left and
+/// nothing conclusive returned: absence of an answer is never proof of
+/// absence.
+pub(crate) fn service_generation_proof(endpoint: &str, peer_key: &str) -> PeerProof {
+    let Some(port) = control_port(endpoint) else {
+        return PeerProof::Unanswered;
+    };
+    let Some(mut connection) = BareConnection::connect(port, Duration::from_secs(2)) else {
+        return PeerProof::Absent;
+    };
+    let challenge = uuid::Uuid::new_v4().simple().to_string();
+    let request = format!(
+        "GET /control/peer HTTP/1.1\r\nhost: 127.0.0.1:{port}\r\nx-flr-peer-challenge: {challenge}\r\nconnection: close\r\n\r\n"
+    );
+    if connection
+        .send(request.as_bytes(), Some(PEER_PROOF_TIMEOUT))
+        .is_err()
+    {
+        return PeerProof::Unanswered;
+    }
+    match connection.reply(
+        Some(Instant::now() + PEER_PROOF_TIMEOUT),
+        None,
+        MAX_HTTP_HEADER_BYTES,
+    ) {
+        // A listener answered — the only answer that keeps the peer is
+        // its own proof; anything else is someone else's port.
+        ReplyRead::Reply(reply)
+            if reply.status == 200
+                && std::str::from_utf8(reply.body.trim_ascii())
+                    .ok()
+                    .is_some_and(|proof| {
+                        constant_time_eq(proof, &peer_proof(peer_key, &challenge))
+                    }) =>
+        {
+            PeerProof::Proven
+        }
+        ReplyRead::Reply(_) => PeerProof::Absent,
+        _ => PeerProof::Unanswered,
+    }
+}
+
 /// Prove the endpoint still belongs to the generation this discovery names,
 /// before any Bearer, caller context or MCP payload crosses. A substituted
 /// listener holding only the abandoned port cannot answer a fresh
@@ -1471,17 +1536,10 @@ pub(crate) fn control_exchange(
 /// that accepts but never answers fails on the proof's own bound rather
 /// than suspending the caller inside the exchange.
 pub(crate) fn prove_service_generation(endpoint: &str, peer_key: &str) -> bool {
-    let Some(port) = control_port(endpoint) else {
-        return false;
-    };
-    let challenge = uuid::Uuid::new_v4().simple().to_string();
-    let request = format!(
-        "GET /control/peer HTTP/1.1\r\nhost: 127.0.0.1:{port}\r\nx-flr-peer-challenge: {challenge}\r\nconnection: close\r\n\r\n"
-    );
-    control_exchange(port, &request, Some(PEER_PROOF_TIMEOUT))
-        .filter(|(status, _)| *status == 200)
-        .and_then(|(_, body)| String::from_utf8(body).ok())
-        .is_some_and(|proof| constant_time_eq(proof.trim(), &peer_proof(peer_key, &challenge)))
+    matches!(
+        service_generation_proof(endpoint, peer_key),
+        PeerProof::Proven
+    )
 }
 
 /// The contract a loopback endpoint answers with, for classifying a
