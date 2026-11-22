@@ -1812,22 +1812,35 @@ pub(crate) fn read_discovery(path: &Path) -> Result<DiscoveryDocument> {
     Ok(document)
 }
 
-pub(crate) fn valid_discovery_document(document: &DiscoveryDocument) -> bool {
-    let port = document
-        .endpoint
+/// The generation's minted shape: the 32 lowercase hex digits a simple
+/// UUID produces. The holder record declares the same generation its
+/// writer publishes, so the same shape admits both.
+pub(crate) fn valid_generation(generation: &str) -> bool {
+    lowercase_hex(generation, 32)
+}
+
+/// The endpoint shape the service publishes — canonical numeric
+/// loopback: the decimal port carries no leading zeros, fits u16 and is
+/// never 0. The holder record declares the same endpoint its writer
+/// publishes, so the same shape admits both.
+pub(crate) fn valid_serving_endpoint(endpoint: &str) -> bool {
+    endpoint
         .strip_prefix("http://127.0.0.1:")
-        .and_then(|value| value.strip_suffix("/mcp"));
-    let valid_port = port.is_some_and(|value| {
-        !value.is_empty()
-            && value.bytes().all(|byte| byte.is_ascii_digit())
-            && value
-                .parse::<u16>()
-                .ok()
-                .is_some_and(|port| port > 0 && port.to_string() == value)
-    });
+        .and_then(|value| value.strip_suffix("/mcp"))
+        .is_some_and(|value| {
+            !value.is_empty()
+                && value.bytes().all(|byte| byte.is_ascii_digit())
+                && value
+                    .parse::<u16>()
+                    .ok()
+                    .is_some_and(|port| port > 0 && port.to_string() == value)
+        })
+}
+
+pub(crate) fn valid_discovery_document(document: &DiscoveryDocument) -> bool {
     document.schema_version == DISCOVERY_SCHEMA
-        && valid_port
-        && lowercase_hex(&document.generation, 32)
+        && valid_serving_endpoint(&document.endpoint)
+        && valid_generation(&document.generation)
         && lowercase_hex(&document.control_token, 64)
         && lowercase_hex(&document.peer_key, 64)
         && !document.tokens.is_empty()
