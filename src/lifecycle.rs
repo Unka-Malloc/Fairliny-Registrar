@@ -508,18 +508,27 @@ fn closing_lease_observation(
                 Err(_) => return Inconclusive,
             };
             match observed {
-                Some(text)
-                    if matches!(
-                        lease_holder_record(&text),
-                        HolderRecord::Serving {
-                            generation: holder,
-                            endpoint: held,
-                        } if Some(holder.as_str()) == generation && held == endpoint
-                    ) && Some(text.as_str()) == proven_record =>
-                {
-                    Consistent
-                }
-                _ => Changed,
+                // The writer publishes its claiming record before
+                // releasing the same marker this observation holds, so
+                // a held record lease never legitimately pairs with a
+                // missing record — nor with bytes no reader admits,
+                // which a live writer owns and will never repair. Both
+                // are permanent state-root failures, not transitions a
+                // retry can outlive.
+                None => Inconclusive,
+                Some(text) => match lease_holder_record(&text) {
+                    HolderRecord::Serving {
+                        generation: holder,
+                        endpoint: held,
+                    } if Some(holder.as_str()) == generation
+                        && held == endpoint
+                        && Some(text.as_str()) == proven_record =>
+                    {
+                        Consistent
+                    }
+                    HolderRecord::Malformed => Inconclusive,
+                    _ => Changed,
+                },
             }
         }
         Err(_) => Inconclusive,
@@ -1187,11 +1196,18 @@ fn stop() -> Result<Value> {
         // that already holds it, so the pinned generation's publication
         // leaving the state root ends the wait just as definitively —
         // the pending stop completes here and is never redirected at the
-        // successor.
+        // successor. The holder evidence is the watch's third leg: a
+        // record that goes missing, malformed or unreadable while the
+        // slot and the document stand still is a failed read no reply
+        // resolves, so the wait ends on it instead of parking forever.
         let pinned_generation = document.generation.clone();
         match transport::bound_control_stop(&document, &|| {
             service_lease_held() != Some(true)
                 || current().is_none_or(|now| now.generation != pinned_generation)
+                || matches!(
+                    service_lease_evidence(Some(pinned_generation.as_str()), &document.endpoint),
+                    transport::HolderEvidence::Inconclusive
+                )
         }) {
             transport::BoundControl::Answered(202) => break,
             // The proven peer refused the credential. That refusal is
@@ -1244,9 +1260,56 @@ fn stop() -> Result<Value> {
             // an older generation speaking the same proof. It answered a
             // fresh challenge, so the verdict is genuinely that peer's —
             // an explicit upgrade requirement, never a silent retry on a
-            // socket that never proved itself.
+            // socket that never proved itself. The verdict is still owed
+            // only to a peer that holds the state root when it lands: the
+            // socket proof ran on the wire before this arm, and a buffered
+            // answer can outlive its holder — the peer may have released
+            // the slot and a successor claimed it before the proof arrived.
+            // Revalidate the pinned document and the holder the same way
+            // `closing_peer_upgrade` does for start: unmoved document, held
+            // slot and holder evidence that still cannot name another
+            // claimant keep the upgrade; a confirmed handoff completes the
+            // pinned stop instead — nothing was sent, so there is no
+            // exchange to carry past the successor's claim.
             transport::BoundControl::PeerUpgrade => {
-                return Err(anyhow!("mcp_stop_peer_upgrade"));
+                match service_lease_held() {
+                    Some(true) => {}
+                    Some(false) => {
+                        clean_stale_generation(&document.generation);
+                        return Ok(status());
+                    }
+                    None => return Err(evidence_unavailable_error()),
+                }
+                if current().is_some_and(|now| now.generation != document.generation)
+                    || foreign_discovery_published()
+                {
+                    return Ok(status());
+                }
+                match service_lease_evidence(Some(document.generation.as_str()), &document.endpoint)
+                {
+                    transport::HolderEvidence::Unknown => {}
+                    // The claiming record names the successor: the
+                    // handoff is established and the pending stop ends
+                    // here, exactly as the acknowledged drain ends on
+                    // the same declaration.
+                    transport::HolderEvidence::Other => return Ok(status()),
+                    transport::HolderEvidence::Free => {
+                        clean_stale_generation(&document.generation);
+                        return Ok(status());
+                    }
+                    transport::HolderEvidence::Inconclusive => {
+                        return Err(evidence_unavailable_error());
+                    }
+                }
+                if current().is_some_and(|now| now.generation == document.generation) {
+                    return Err(anyhow!("mcp_stop_peer_upgrade"));
+                }
+                // The document the proof ran on left the state root
+                // while the slot still stands: the pinned generation's
+                // own teardown is in flight — no verdict to land and no
+                // handoff yet confirmed, so the loop's lease rules end
+                // the wait exactly as they do after a dead transport.
+                thread::sleep(Duration::from_millis(25));
             }
             // Any other outcome — a dead transport, a refused status, or
             // the watch reporting the generation definitively lost — is
@@ -1291,12 +1354,17 @@ fn stop() -> Result<Value> {
             None => return Err(evidence_unavailable_error()),
         }
         // A held slot whose record no reader admits is a permanent
-        // state-root failure, not a drain still in flight.
-        if matches!(
-            service_lease_evidence(Some(document.generation.as_str()), &document.endpoint),
-            transport::HolderEvidence::Inconclusive
-        ) {
-            return Err(evidence_unavailable_error());
+        // state-root failure, not a drain still in flight — and one
+        // whose record names another claimant is the successor's own
+        // declaration: the lease already changed hands, so the drain
+        // ends on the claiming record instead of waiting on the
+        // successor's publication.
+        match service_lease_evidence(Some(document.generation.as_str()), &document.endpoint) {
+            transport::HolderEvidence::Inconclusive => {
+                return Err(evidence_unavailable_error());
+            }
+            transport::HolderEvidence::Other => break,
+            _ => {}
         }
         thread::sleep(Duration::from_millis(25));
     }
@@ -1305,8 +1373,9 @@ fn stop() -> Result<Value> {
     // generation: a caller that replaces the service here can spawn a
     // child that loses the lease to the still-draining holder and reports
     // mcp_start_failed. The stop completes once the pinned holder's lease
-    // ends — or a successor's own publication, which already proves the
-    // lease changed hands, whether or not this binary can admit it.
+    // ends — or a successor's own claim, which already proves the lease
+    // changed hands: its claiming record declares it before discovery
+    // does, whether or not this binary can admit the publication.
     loop {
         match service_lease_held() {
             Some(true) => {}
@@ -1318,13 +1387,17 @@ fn stop() -> Result<Value> {
         {
             break;
         }
-        // A held slot whose record no reader admits is a permanent
-        // state-root failure, not a lease still draining.
-        if matches!(
-            service_lease_evidence(Some(document.generation.as_str()), &document.endpoint),
-            transport::HolderEvidence::Inconclusive
-        ) {
-            return Err(evidence_unavailable_error());
+        match service_lease_evidence(Some(document.generation.as_str()), &document.endpoint) {
+            // A held slot whose record no reader admits is a permanent
+            // state-root failure, not a lease still draining.
+            transport::HolderEvidence::Inconclusive => {
+                return Err(evidence_unavailable_error());
+            }
+            // The stopped generation's lease is a successor's now:
+            // its claiming record establishes the handoff without
+            // waiting for the successor to publish.
+            transport::HolderEvidence::Other => break,
+            _ => {}
         }
         thread::sleep(Duration::from_millis(25));
     }
@@ -4634,6 +4707,239 @@ mod tests {
         assert!(
             !root.join("discovery.json").exists(),
             "the stale foreign document was reclaimed"
+        );
+
+        private_state::clear_state_root_override();
+        fs::remove_dir_all(&root).expect("cleanup");
+    }
+
+    /// A blocked reply wait watches the holder evidence too, not only
+    /// the lease and the document: if the record becomes missing,
+    /// malformed or unreadable while the peer holds the proven socket
+    /// open, the wait ends on the failed read instead of parking
+    /// forever — the healthy drain keeps its unbounded window only
+    /// while the evidence still reads.
+    #[test]
+    fn a_blocked_stop_surfaces_unreadable_holder_evidence() {
+        let _serial = private_state::STATE_ROOT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let root = state_root("stop-blocked-evidence");
+        let peer_key = "c".repeat(64);
+        // Proves on a kept-open connection, sees the stop request on
+        // that same socket, then holds it without answering — a drain
+        // that never finishes.
+        let (port, stops, halt, server) =
+            proving_service_with(&peer_key, |_| ("202 Accepted".to_owned(), true));
+        publish(&root, &fixture_document(port));
+        let _lease = hold_lease_as(&root, &"a".repeat(32), &fixture_endpoint(port));
+
+        let outcome = thread::spawn(stop);
+        for _ in 0..400 {
+            if stops.load(Ordering::SeqCst) > 0 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert_eq!(
+            stops.load(Ordering::SeqCst),
+            1,
+            "the stop request reached the proven connection and is now blocked"
+        );
+        assert!(
+            !outcome.is_finished(),
+            "a live generation's silent drain waits while the evidence reads"
+        );
+
+        // The record the bound writer owns becomes bytes no reader
+        // admits while the slot and the document stand still: the
+        // reply wait's evidence leg must end it.
+        fs::write(root.join(HOLDER_RECORD_FILE), b"flr.holder.v9\n").expect("malformed record");
+        for _ in 0..400 {
+            if outcome.is_finished() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            outcome.is_finished(),
+            "unreadable holder evidence must end the blocked reply wait"
+        );
+        let error = outcome
+            .join()
+            .expect("stop thread")
+            .expect_err("stop cannot wait on evidence nobody can read")
+            .to_string();
+        assert!(
+            error.starts_with("flr_service_evidence_unavailable"),
+            "stop surfaces the failed evidence read, got: {error}"
+        );
+
+        halt.store(true, Ordering::SeqCst);
+        server.join().expect("fixture server");
+        private_state::clear_state_root_override();
+        fs::remove_dir_all(&root).expect("cleanup");
+    }
+
+    /// The closing-socket peer's upgrade verdict must not outlive the
+    /// handoff: its buffered proof can land after the peer released the
+    /// slot and a successor claimed it — the claiming record names the
+    /// new holder, so the pending stop completes on the confirmed
+    /// handoff instead of reporting an upgrade nobody still owns.
+    #[test]
+    fn a_departed_peers_upgrade_completes_the_pinned_stop() {
+        let _serial = private_state::STATE_ROOT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let root = state_root("stop-departed-upgrade");
+        let peer_key = "c".repeat(64);
+        // Answers the generation proof but closes the proven socket —
+        // the buffered answer the departed peer leaves on the port
+        // while the slot already belongs to a claiming successor.
+        let (port, halt, server) = proving_closing_service(&peer_key);
+        publish(&root, &fixture_document(port));
+        let _successor = hold_lease_claiming(&root);
+
+        let value = stop().expect("the confirmed handoff completes the pinned stop");
+        assert_eq!(value["state"], "stopped");
+
+        halt.store(true, Ordering::SeqCst);
+        server.join().expect("fixture server");
+        private_state::clear_state_root_override();
+        fs::remove_dir_all(&root).expect("cleanup");
+    }
+
+    /// The same proof keeps its verdict while the peer it ran on still
+    /// holds the state root: document unmoved, slot held, and the
+    /// holder record still naming the pinned generation — the upgrade
+    /// requirement surfaces exactly as before.
+    #[test]
+    fn a_bound_closing_peers_upgrade_still_surfaces() {
+        let _serial = private_state::STATE_ROOT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let root = state_root("stop-bound-upgrade");
+        let peer_key = "c".repeat(64);
+        let (port, halt, server) = proving_closing_service(&peer_key);
+        publish(&root, &fixture_document(port));
+        let _lease = hold_lease_as(&root, &"a".repeat(32), &fixture_endpoint(port));
+
+        let error = stop()
+            .expect_err("a closing peer still holding the root keeps its verdict")
+            .to_string();
+        assert_eq!(error, "mcp_stop_peer_upgrade");
+
+        halt.store(true, Ordering::SeqCst);
+        server.join().expect("fixture server");
+        private_state::clear_state_root_override();
+        fs::remove_dir_all(&root).expect("cleanup");
+    }
+
+    /// The acknowledged stop's drain ends on the successor's claim, not
+    /// its publication: the stopped generation's slot is the
+    /// successor's while discovery still names the pinned document —
+    /// the claiming record already establishes the handoff, so waiting
+    /// on a publication that has not happened yet would park the
+    /// completed stop forever.
+    #[test]
+    fn an_acknowledged_stop_ends_the_drain_at_the_successors_claim() {
+        let _serial = private_state::STATE_ROOT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let root = state_root("stop-drain-successor");
+        let peer_key = "c".repeat(64);
+        let (port, stops, halt, server) = proving_service(&peer_key, "202 Accepted");
+        publish(&root, &fixture_document(port));
+        // The successor already owns the slot with only its claiming
+        // record: discovery never advances for the drain to see.
+        let _successor = hold_lease_claiming(&root);
+
+        let value = stop().expect("the successor's claim completes the drain");
+        assert_eq!(value["state"], "stopped");
+        assert_eq!(
+            stops.load(Ordering::SeqCst),
+            1,
+            "the pinned peer acknowledged the stop exactly once"
+        );
+
+        halt.store(true, Ordering::SeqCst);
+        server.join().expect("fixture server");
+        private_state::clear_state_root_override();
+        fs::remove_dir_all(&root).expect("cleanup");
+    }
+
+    /// A record that goes missing or malformed under a held record
+    /// lease is not a mid-proof transition: the writer publishes its
+    /// record before releasing the same marker the closing observation
+    /// holds, so a live writer never legitimately shows none. The
+    /// observation reports inconclusive evidence — never the `Changed`
+    /// that would downgrade to a wait and let `start` spawn a child
+    /// against the broken state root.
+    #[test]
+    fn a_broken_record_under_a_live_writer_is_not_a_transition() {
+        let _serial = private_state::STATE_ROOT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let root = state_root("closing-broken-record");
+        let generation = "a".repeat(32);
+        let endpoint = fixture_endpoint(9);
+        let proven = format!("{LEASE_RECORD_VERSION}\n{generation}\n{endpoint}\n");
+        let _lease = hold_lease(&root);
+        let _record = holder_lease(&root).expect("record lease");
+
+        // The record a live writer owns is gone entirely.
+        assert!(
+            matches!(
+                closing_lease_observation(
+                    Some(generation.as_str()),
+                    &endpoint,
+                    Some(proven.as_str())
+                ),
+                ClosingObservation::Inconclusive
+            ),
+            "a missing record under a live writer is inconclusive, not a transition"
+        );
+
+        // The same held lease carrying bytes no reader admits.
+        fs::write(root.join(HOLDER_RECORD_FILE), b"flr.holder.v9\n").expect("malformed record");
+        assert!(
+            matches!(
+                closing_lease_observation(
+                    Some(generation.as_str()),
+                    &endpoint,
+                    Some(proven.as_str())
+                ),
+                ClosingObservation::Inconclusive
+            ),
+            "a malformed record under a live writer is inconclusive, not a transition"
+        );
+
+        // The declaration the proof ran on is still the consistent
+        // case, and a record naming another claimant is still a real
+        // transition — only the failed states moved.
+        write_holder_record(&root, &generation, &endpoint).expect("serving record");
+        assert!(
+            matches!(
+                closing_lease_observation(
+                    Some(generation.as_str()),
+                    &endpoint,
+                    Some(proven.as_str())
+                ),
+                ClosingObservation::Consistent
+            ),
+            "the proven record remains the observation's consistent case"
+        );
+        write_holder_record(&root, &"f".repeat(32), &endpoint).expect("successor record");
+        assert!(
+            matches!(
+                closing_lease_observation(
+                    Some(generation.as_str()),
+                    &endpoint,
+                    Some(proven.as_str())
+                ),
+                ClosingObservation::Changed
+            ),
+            "a record naming another claimant stays a real transition"
         );
 
         private_state::clear_state_root_override();
