@@ -1293,10 +1293,10 @@ enum Fill {
 }
 
 impl BareConnection {
-    fn connect(port: u16, timeout: Duration) -> Option<Self> {
+    fn connect(port: u16, timeout: Duration) -> std::io::Result<Self> {
         let stream =
-            TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], port)), timeout).ok()?;
-        Some(Self {
+            TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], port)), timeout)?;
+        Ok(Self {
             stream,
             received: Vec::new(),
         })
@@ -1451,7 +1451,7 @@ pub(crate) fn control_exchange(
     request: &str,
     read_bound: Option<Duration>,
 ) -> Option<(u16, Vec<u8>)> {
-    let mut connection = BareConnection::connect(port, Duration::from_secs(2))?;
+    let mut connection = BareConnection::connect(port, Duration::from_secs(2)).ok()?;
     connection.send(request.as_bytes(), None).ok()?;
     match connection.reply(
         read_bound.map(|bound| Instant::now() + bound),
@@ -1486,15 +1486,37 @@ pub(crate) enum PeerProof {
 /// challenge the peer must answer as this generation, classified so a
 /// verdict can require positive evidence — a departed endpoint or a
 /// successor's claim — before it reports a stop the peer never gave.
-/// `Unanswered` covers every outcome where the challenge left and
-/// nothing conclusive returned: absence of an answer is never proof of
-/// absence.
+/// `Unanswered` covers every outcome where nothing conclusive
+/// returned — including a connect that never reached the endpoint:
+/// absence of an answer is never proof of absence.
 pub(crate) fn service_generation_proof(endpoint: &str, peer_key: &str) -> PeerProof {
+    service_generation_proof_on(endpoint, peer_key, |port| {
+        BareConnection::connect(port, Duration::from_secs(2))
+    })
+}
+
+/// `service_generation_proof` with its connect supplied — the connect
+/// step's failure class is part of the verdict, so callers can prove
+/// the classification a real socket cannot be steered to.
+fn service_generation_proof_on(
+    endpoint: &str,
+    peer_key: &str,
+    connect: impl FnOnce(u16) -> std::io::Result<BareConnection>,
+) -> PeerProof {
     let Some(port) = control_port(endpoint) else {
         return PeerProof::Unanswered;
     };
-    let Some(mut connection) = BareConnection::connect(port, Duration::from_secs(2)) else {
-        return PeerProof::Absent;
+    let mut connection = match connect(port) {
+        Ok(connection) => connection,
+        // Only a refusal conclusively answers for the port: nothing
+        // listens there. A connect that timed out — or one the local
+        // socket could not even attempt — resolves nothing: the peer
+        // may still hold the lease and serve behind a transient fault,
+        // so a failed connect is never evidence the peer left.
+        Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => {
+            return PeerProof::Absent;
+        }
+        Err(_) => return PeerProof::Unanswered,
     };
     let challenge = uuid::Uuid::new_v4().simple().to_string();
     let request = format!(
@@ -1622,8 +1644,16 @@ pub(crate) fn endpoint_contract(
     let Some(port) = control_port(endpoint) else {
         return EndpointContract::Indeterminate;
     };
-    let Some(mut connection) = BareConnection::connect(port, PEER_PROOF_TIMEOUT) else {
-        return EndpointContract::Dead;
+    let mut connection = match BareConnection::connect(port, PEER_PROOF_TIMEOUT) {
+        Ok(connection) => connection,
+        // A refused connect is the only conclusive "nobody listens": a
+        // connect that timed out or could not be attempted proves
+        // nothing about the endpoint, so it cannot mint the
+        // publisher-gone verdict either.
+        Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => {
+            return EndpointContract::Dead;
+        }
+        Err(_) => return EndpointContract::Indeterminate,
     };
     let challenge = uuid::Uuid::new_v4().simple().to_string();
     let request = format!(
@@ -1742,7 +1772,7 @@ enum ProvenChannel {
 /// proved its peer and stayed open carries the credential it was proven
 /// for, so no unproven window sits between proof and payload.
 fn prove_channel(port: u16, peer_key: &str, connect_timeout: Duration) -> ProvenChannel {
-    let Some(mut connection) = BareConnection::connect(port, connect_timeout) else {
+    let Ok(mut connection) = BareConnection::connect(port, connect_timeout) else {
         return ProvenChannel::Unproven;
     };
     let challenge = uuid::Uuid::new_v4().simple().to_string();
@@ -3265,5 +3295,40 @@ mod tests {
         drop(service);
         crate::private_state::clear_state_root_override();
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The follow-up re-proof's connect classification: only a refusal
+    /// conclusively answers for the port. A connect that timed out — or
+    /// one the local socket could not even attempt — is `Unanswered`,
+    /// never `Absent`: a live holder can sit behind a transient connect
+    /// failure and still serve, so a failed connect is no evidence the
+    /// peer left.
+    #[test]
+    fn a_timed_out_follow_up_connect_is_not_absence() {
+        // The live holder: a real listener owns the port, so the only
+        // variable under test is the connect's own failure class.
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("address").port();
+        let endpoint = format!("http://127.0.0.1:{port}/mcp");
+        let peer_key = "c".repeat(64);
+        for kind in [
+            std::io::ErrorKind::TimedOut,
+            std::io::ErrorKind::AddrNotAvailable,
+        ] {
+            let proof = service_generation_proof_on(&endpoint, &peer_key, move |_| {
+                Err(std::io::Error::from(kind))
+            });
+            assert!(
+                matches!(proof, PeerProof::Unanswered),
+                "a {kind:?} connect resolves nothing — the holder may still serve"
+            );
+        }
+        let proof = service_generation_proof_on(&endpoint, &peer_key, |_| {
+            Err(std::io::Error::from(std::io::ErrorKind::ConnectionRefused))
+        });
+        assert!(
+            matches!(proof, PeerProof::Absent),
+            "a refused connect is the only conclusive absence"
+        );
     }
 }
