@@ -1237,6 +1237,12 @@ fn stop() -> Result<Value> {
             },
         }
     };
+    // The upgrade revalidation a proven-but-closing peer earned:
+    // pending from the first closed-socket verdict until a follow-up
+    // classifies the endpoint or the slot's own evidence resolves the
+    // handoff — a transient exchange failure that retires the bound
+    // attempt does not retire it.
+    let mut upgrade_pending = false;
     loop {
         match service_lease_held() {
             Some(true) => {}
@@ -1349,6 +1355,7 @@ fn stop() -> Result<Value> {
             // pinned stop instead — nothing was sent, so there is no
             // exchange to carry past the successor's claim.
             transport::BoundControl::PeerUpgrade => {
+                upgrade_pending = true;
                 match service_lease_held() {
                     Some(true) => {}
                     Some(false) => {
@@ -1520,6 +1527,22 @@ fn stop() -> Result<Value> {
                 // departed endpoint forever.
                 if pinned_declared
                     && declared_holder(&document.generation, &document.endpoint) == Some(false)
+                {
+                    return Ok(status());
+                }
+                // The pending upgrade revalidation survives the bound
+                // exchange's loss: a closed endpoint earns every retry
+                // the same connect failure — stale discovery and the
+                // anonymous hold would otherwise strand the stop on
+                // exchanges that can never classify the endpoint
+                // again. The pending verdict's own challenge runs
+                // here instead: an endpoint conclusively not this
+                // generation's ends the stop the retries never could.
+                if upgrade_pending
+                    && matches!(
+                        transport::service_generation_proof(&document.endpoint, &document.peer_key),
+                        transport::PeerProof::Absent
+                    )
                 {
                     return Ok(status());
                 }
@@ -2727,6 +2750,83 @@ mod tests {
             }
         });
         (port, accepts, stops, halt, handle)
+    }
+
+    /// A recordless peer whose first follow-up can only ever time out:
+    /// it answers the pin and bound proofs with `connection: close` —
+    /// the upgrade verdict a generation that predates bound exchanges
+    /// leaves — holds the follow-up challenge's socket silent past the
+    /// proof's own bound while it still holds the lease, then exits
+    /// with the port while a successor that keeps no holder record
+    /// takes the slot on a bare hold and never publishes. `accepts`
+    /// counts connections; `halt` releases the successor's hold.
+    fn proving_stall_then_recordless_handoff(
+        root: &Path,
+        peer_key: &str,
+    ) -> (
+        u16,
+        Arc<AtomicUsize>,
+        Arc<AtomicBool>,
+        thread::JoinHandle<()>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("address").port();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let halt = Arc::new(AtomicBool::new(false));
+        let handle = thread::spawn({
+            let root = root.to_path_buf();
+            let peer_key = peer_key.to_owned();
+            let accepts = Arc::clone(&accepts);
+            let halt = Arc::clone(&halt);
+            move || {
+                let mut listener = Some(listener);
+                // A bare hold: the pinned peer predates holder records,
+                // so its slot reads the same `Unknown` the recordless
+                // successor's claim later will.
+                let mut lease = Some(hold_lease(&root));
+                let mut successor: Option<fs::File> = None;
+                for index in 0..3 {
+                    let Ok((mut stream, _)) = listener.as_ref().expect("listener").accept() else {
+                        break;
+                    };
+                    accepts.fetch_add(1, Ordering::SeqCst);
+                    let Some(head) = read_request_head(&mut stream) else {
+                        continue;
+                    };
+                    let challenge = head
+                        .split("x-flr-peer-challenge: ")
+                        .nth(1)
+                        .and_then(|rest| rest.split("\r\n").next())
+                        .unwrap_or_default()
+                        .to_owned();
+                    let proof = transport::peer_proof(&peer_key, &challenge);
+                    if index == 2 {
+                        // The first follow-up: the socket stays held
+                        // and silent past the proof's own bound — a
+                        // live holder whose challenge only ever times
+                        // out — then the peer exits with the port
+                        // while the slot passes to a recordless
+                        // successor's bare hold.
+                        thread::sleep(Duration::from_secs(4));
+                        drop(stream);
+                        drop(listener.take());
+                        drop(lease.take());
+                        successor = Some(hold_lease(&root));
+                        break;
+                    }
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{proof}",
+                        proof.len()
+                    );
+                }
+                while !halt.load(Ordering::SeqCst) {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                drop(successor);
+            }
+        });
+        (port, accepts, halt, handle)
     }
 
     /// The lease the fixture holds on the state root's `service.lock`,
@@ -5634,6 +5734,48 @@ mod tests {
             stops.load(Ordering::SeqCst),
             1,
             "the departed endpoint was never retried"
+        );
+
+        halt.store(true, Ordering::SeqCst);
+        server.join().expect("fixture server");
+        private_state::clear_state_root_override();
+        fs::remove_dir_all(&root).expect("cleanup");
+    }
+
+    /// A timed-out first follow-up leaves the upgrade revalidation
+    /// pending, not abandoned: the recordless peer proves the pin and
+    /// bound challenges then closes both sockets, holds its first
+    /// follow-up silent past the proof bound while its lease still
+    /// stands, and exits with the port while a successor that keeps no
+    /// holder record takes the slot on a bare hold — stale discovery
+    /// and the anonymous `Unknown` hold answer every later exchange
+    /// the same. Once the endpoint is conclusively gone, the pending
+    /// revalidation's own proof ends the stop the bound retries could
+    /// never reach again.
+    #[test]
+    fn a_timed_out_follow_up_ends_at_the_recordless_handoff() {
+        let _serial = private_state::STATE_ROOT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let root = state_root("stop-stalled-then-recordless");
+        let peer_key = "c".repeat(64);
+        let (port, accepts, halt, server) = proving_stall_then_recordless_handoff(&root, &peer_key);
+        // The fixture takes its bare hold inside its own thread: wait
+        // for the slot to stand before the stop runs.
+        for _ in 0..400 {
+            if service_lease_held() == Some(true) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        publish(&root, &fixture_document(port));
+
+        let value = stop().expect("the recordless handoff completes the pinned stop");
+        assert_eq!(value["state"], "stopped");
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            3,
+            "the pin, the bound proof and the stalled follow-up were the whole exchange"
         );
 
         halt.store(true, Ordering::SeqCst);
