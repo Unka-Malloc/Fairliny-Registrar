@@ -182,15 +182,34 @@ enum HolderRecord {
 }
 
 fn lease_holder_record(text: &str) -> HolderRecord {
-    let mut lines = text.lines();
-    if lines.next() != Some(LEASE_RECORD_VERSION) {
+    // The record is exactly what the writer emits — the version, the
+    // generation and the endpoint, each its own newline-terminated line
+    // and nothing more. Bytes that merely resemble the shape — a write
+    // truncated at any point, or anything appended past it — are no
+    // record at all: under a held record lease a live writer owns them
+    // and will never repair them.
+    let Some(body) = text
+        .strip_prefix(LEASE_RECORD_VERSION)
+        .and_then(|rest| rest.strip_prefix('\n'))
+        .and_then(|rest| rest.strip_suffix('\n'))
+    else {
+        return HolderRecord::Malformed;
+    };
+    let mut fields = body.split('\n');
+    let generation = fields.next().unwrap_or_default();
+    let Some(endpoint) = fields.next() else {
+        return HolderRecord::Malformed;
+    };
+    if fields.next().is_some() {
         return HolderRecord::Malformed;
     }
-    let generation = lines.next().unwrap_or_default();
     if generation == "-" {
-        return HolderRecord::Claiming;
+        return if endpoint.is_empty() {
+            HolderRecord::Claiming
+        } else {
+            HolderRecord::Malformed
+        };
     }
-    let endpoint = lines.next().unwrap_or_default();
     if generation.is_empty() || endpoint.is_empty() {
         return HolderRecord::Malformed;
     }
@@ -557,10 +576,20 @@ fn foreign_document_verdict() -> ForeignVerdict {
         }
         return ForeignVerdict::Pending;
     };
-    if serde_json::from_str::<transport::DiscoveryDocument>(&text)
-        .ok()
-        .is_some_and(|document| transport::valid_discovery_document(&document))
+    if let Ok(document) = serde_json::from_str::<transport::DiscoveryDocument>(&text)
+        && transport::valid_discovery_document(&document)
     {
+        // An admissible document is the startup window only while the
+        // state root's own evidence still reads: a live holder keeping
+        // a record no reader admits — or any other unreadable evidence —
+        // is a permanent condition the document cannot hide, never a
+        // republish worth waiting on.
+        if matches!(
+            service_lease_evidence(Some(document.generation.as_str()), &document.endpoint),
+            transport::HolderEvidence::Inconclusive
+        ) {
+            return ForeignVerdict::Inconclusive;
+        }
         return ForeignVerdict::Pending;
     }
     let document = serde_json::from_str::<Value>(&text).unwrap_or_default();
@@ -762,6 +791,38 @@ fn service_readiness() -> transport::ConnectorHealth {
         .unwrap_or(transport::ConnectorHealth::Unavailable)
 }
 
+/// Whether the closing-socket peer's upgrade verdict still stands once
+/// its own exchange ends. `connector_health` reports `PeerUpgrade` off
+/// the reply it read, and that reply can be a departing holder's last
+/// buffered answer — the proof takes real time, and the peer may have
+/// released the slot between answering and the reply landing. The
+/// verdict is owed only to a peer still bound to the state root: the
+/// document it proved must still be published and the slot it proved
+/// under still held. A peer that left with its answer blocks no
+/// replacement — the freed slot takes it instead.
+fn closing_peer_upgrade() -> bool {
+    let Some(document) = current() else {
+        return false;
+    };
+    let Some((caller, _)) = document.tokens.iter().next() else {
+        return false;
+    };
+    let Ok(discovery) = transport::load_connector_discovery(caller) else {
+        return false;
+    };
+    if !matches!(
+        transport::connector_health(&discovery),
+        transport::ConnectorHealth::PeerUpgrade
+    ) {
+        return false;
+    }
+    current().is_some_and(|now| {
+        now.generation == document.generation
+            && now.endpoint == document.endpoint
+            && now.peer_key == document.peer_key
+    }) && service_lease_held() == Some(true)
+}
+
 fn status() -> Value {
     let running = matches!(service_readiness(), transport::ConnectorHealth::Ready);
     json!({"service":"flr","state":if running {"running"} else {"stopped"}})
@@ -950,8 +1011,10 @@ fn start(config: &Path) -> Result<Value> {
     // socket predates this binary's bound exchanges: readiness can never
     // accept it, the valid document never turns foreign, and it keeps
     // the slot — so the upgrade verdict surfaces now instead of spawning
-    // a child that can only die on the same held lease.
-    if matches!(service_readiness(), transport::ConnectorHealth::PeerUpgrade) {
+    // a child that can only die on the same held lease. The verdict is
+    // owed only while that peer still holds the state root: a reply
+    // that outlived its own lease blocks no replacement.
+    if closing_peer_upgrade() {
         return Err(peer_upgrade_error());
     }
     // A holder whose discovery this binary cannot admit will never
@@ -993,8 +1056,9 @@ fn start(config: &Path) -> Result<Value> {
             }
             // The child died on a slot a closing-socket peer still
             // holds: the same upgrade verdict as before the spawn, not
-            // another wait on the valid document it can never move.
-            if matches!(service_readiness(), transport::ConnectorHealth::PeerUpgrade) {
+            // another wait on the valid document it can never move —
+            // and not a departed peer's buffered reply either.
+            if closing_peer_upgrade() {
                 return Err(peer_upgrade_error());
             }
             match foreign_document_verdict() {
@@ -1036,9 +1100,19 @@ fn stop() -> Result<Value> {
                 // running. Only a document whose endpoint answers the
                 // generation proof belongs to the live holder; anything
                 // else waits for the holder's own publication to replace
-                // it.
+                // it. Before that wait runs again the holder record is
+                // evidence on its own: a live holder keeping bytes no
+                // reader admits is a permanent state-root failure, never
+                // a publication window — so a dead endpoint the proof
+                // cannot reach never hides it.
                 if transport::prove_service_generation(&document.endpoint, &document.peer_key) {
                     break document;
+                }
+                if matches!(
+                    service_lease_evidence(Some(document.generation.as_str()), &document.endpoint),
+                    transport::HolderEvidence::Inconclusive
+                ) {
+                    return Err(evidence_unavailable_error());
                 }
                 thread::sleep(Duration::from_millis(25));
             }
@@ -1157,6 +1231,15 @@ fn stop() -> Result<Value> {
                 }
                 if current().is_some_and(|now| now.generation != document.generation) {
                     return Ok(status());
+                }
+                // A holder keeping a record no reader admits is a
+                // permanent state-root failure, not a transient refusal
+                // worth another exchange.
+                if matches!(
+                    service_lease_evidence(Some(document.generation.as_str()), &document.endpoint),
+                    transport::HolderEvidence::Inconclusive
+                ) {
+                    return Err(evidence_unavailable_error());
                 }
                 thread::sleep(Duration::from_millis(25));
             }
@@ -3814,6 +3897,47 @@ mod tests {
         fs::remove_dir_all(&root).expect("cleanup");
     }
 
+    /// The closing peer's buffered reply must not outlive its own
+    /// lease: a holder that proves the generation, closes the proven
+    /// socket and releases the slot with its last answer leaves a free
+    /// slot behind — the reply still reads `PeerUpgrade` on the wire,
+    /// but the verdict is revalidated against the published document
+    /// and the lease before it surfaces, so the freed slot takes the
+    /// replacement attempt instead of a verdict nobody still owns.
+    #[test]
+    fn a_departed_closing_peer_blocks_no_replacement() {
+        let _serial = private_state::STATE_ROOT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let root = state_root("start-departed-peer");
+        let peer_key = "c".repeat(64);
+        // Two proofs: the first serves the readiness probe while the
+        // lease is still held; the second carries the departure — the
+        // holder's lease ends before its closing answer leaves the
+        // socket, so the buffered reply arrives over a freed slot.
+        let (port, accepts, server) = proving_holder_then_exit(&root, &peer_key, 2);
+        publish(&root, &fixture_document(port));
+
+        let config = root.join("services.toml");
+        fs::write(&config, b"").expect("config");
+        let error = start(&config)
+            .expect_err("the freed slot's replacement attempt fails its own way")
+            .to_string();
+        assert_eq!(
+            error, "mcp_start_failed",
+            "the freed slot took the replacement attempt, not the departed peer's verdict, got: {error}"
+        );
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            2,
+            "both proofs were answered before the verdict was weighed"
+        );
+
+        server.join().expect("fixture server");
+        private_state::clear_state_root_override();
+        fs::remove_dir_all(&root).expect("cleanup");
+    }
+
     /// A holder record a live writer owns but no reader can admit — an
     /// incompatible version or a truncated write — is unavailable
     /// evidence, never a successor's pre-publication window: the peer
@@ -3882,6 +4006,137 @@ mod tests {
 
         halt.store(true, Ordering::SeqCst);
         server.join().expect("fixture server");
+        private_state::clear_state_root_override();
+        fs::remove_dir_all(&root).expect("cleanup");
+    }
+
+    /// The record is complete or it is no record at all: a v1 record
+    /// truncated mid-endpoint used to read as another serving holder —
+    /// bytes a live writer under the held record lease owns and will
+    /// never repair — so both commands waited on a declaration that
+    /// could never land. Only the writer's exact shape is a record now:
+    /// truncation at any point, or bytes appended past it, is malformed
+    /// and reports inconclusive evidence.
+    #[test]
+    fn a_truncated_holder_record_is_inconclusive_evidence() {
+        let _serial = private_state::STATE_ROOT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let root = state_root("foreign-truncated-record");
+        let generation = "a".repeat(32);
+        let endpoint = fixture_endpoint(9);
+
+        // The parser admits only the writer's exact three-line shape:
+        // truncation at any point, a claiming record carrying an
+        // endpoint, or bytes past the record are all malformed.
+        assert!(matches!(
+            lease_holder_record(&format!(
+                "{LEASE_RECORD_VERSION}\n{generation}\n{endpoint}\n"
+            )),
+            HolderRecord::Serving { .. }
+        ));
+        assert!(matches!(
+            lease_holder_record(&format!("{LEASE_RECORD_VERSION}\n-\n\n")),
+            HolderRecord::Claiming
+        ));
+        for bytes in [
+            format!("{LEASE_RECORD_VERSION}\n{generation}\nhttp://127.0.0.1:"),
+            format!("{LEASE_RECORD_VERSION}\n{generation}\n"),
+            format!("{LEASE_RECORD_VERSION}\n{}", &generation[..8]),
+            format!("{LEASE_RECORD_VERSION}\n"),
+            format!("{LEASE_RECORD_VERSION}\n-\n"),
+            format!("{LEASE_RECORD_VERSION}\n-\n{endpoint}\n"),
+            format!("{LEASE_RECORD_VERSION}\n{generation}\n{endpoint}\nextra\n"),
+            format!("{LEASE_RECORD_VERSION}\n{generation}\n{endpoint}"),
+        ] {
+            assert!(
+                matches!(lease_holder_record(&bytes), HolderRecord::Malformed),
+                "bytes outside the writer's shape are no record: {bytes:?}"
+            );
+        }
+
+        // End to end: the truncated record a live writer owns under the
+        // held record lease is inconclusive evidence, never another
+        // holder's declaration a wait can outlive.
+        let _lease = hold_lease(&root);
+        let _record = holder_lease(&root).expect("record lease");
+        fs::write(
+            root.join(HOLDER_RECORD_FILE),
+            format!("{LEASE_RECORD_VERSION}\n{generation}\nhttp://127.0.0.1:"),
+        )
+        .expect("truncated record");
+        assert!(
+            matches!(
+                service_lease_evidence(Some(generation.as_str()), &endpoint),
+                transport::HolderEvidence::Inconclusive
+            ),
+            "a truncated record under a live writer is inconclusive evidence"
+        );
+
+        private_state::clear_state_root_override();
+        fs::remove_dir_all(&root).expect("cleanup");
+    }
+
+    /// An admissible document cannot hide unreadable evidence either:
+    /// with a stale valid document naming a dead endpoint and a live
+    /// holder keeping a record no reader admits, the foreign check
+    /// would stay Pending forever — start spawning a child that can
+    /// only die on the held lease and looping on it, stop probing the
+    /// dead endpoint without ever reading the record. The holder
+    /// evidence is consulted before either command waits again, so
+    /// both surface the failed read.
+    #[test]
+    fn a_valid_document_cannot_hide_unreadable_holder_evidence() {
+        let _serial = private_state::STATE_ROOT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let root = state_root("lifecycle-valid-stale");
+        let dead_port = {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+            let port = listener.local_addr().expect("address").port();
+            drop(listener);
+            port
+        };
+        publish(&root, &fixture_document(dead_port));
+        let _lease = hold_lease(&root);
+        let _record = holder_lease(&root).expect("record lease");
+        fs::write(root.join(HOLDER_RECORD_FILE), b"flr.holder.v9\n").expect("malformed record");
+
+        assert!(
+            matches!(foreign_document_verdict(), ForeignVerdict::Inconclusive),
+            "an admissible document does not turn unreadable evidence into a wait"
+        );
+
+        let outcome = thread::spawn(stop);
+        for _ in 0..200 {
+            if outcome.is_finished() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        let error = outcome
+            .join()
+            .expect("stop thread")
+            .expect_err("stop cannot probe the dead endpoint past unreadable evidence")
+            .to_string();
+        assert!(
+            error.starts_with("flr_service_evidence_unavailable"),
+            "stop surfaces the failed evidence read, got: {error}"
+        );
+
+        // `start` surfaces the same failure before a child is even
+        // spawned: the foreign check reads the record, and a spawned
+        // child could only die on the held lease to the same answer.
+        let config = root.join("services.toml");
+        fs::write(&config, b"").expect("config");
+        let error = start(&config)
+            .expect_err("start cannot spawn past unreadable evidence")
+            .to_string();
+        assert!(
+            error.starts_with("flr_service_evidence_unavailable"),
+            "start surfaces the failed evidence read, got: {error}"
+        );
+
         private_state::clear_state_root_override();
         fs::remove_dir_all(&root).expect("cleanup");
     }
