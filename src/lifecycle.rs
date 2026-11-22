@@ -1151,16 +1151,14 @@ fn start(config: &Path) -> Result<Value> {
     }
     // A slot held under a record nobody keeps — the record lease free,
     // no live writer behind whatever bytes the record still carries —
-    // is an anonymous hold no wait can resolve: nothing names the
-    // holder, so no publication can be waited on for it and a spawned
-    // child could only die on the same hold. The unverified-peer
-    // verdict the foreign probe returns for a holder it cannot bind
-    // surfaces here instead of spending a claim attempt on the answer.
-    match service_lease_evidence(None, "") {
-        transport::HolderEvidence::Unknown => return Err(peer_unverified_error()),
-        transport::HolderEvidence::Inconclusive => return Err(evidence_unavailable_error()),
-        _ => {}
-    }
+    // is an anonymous hold the evidence cannot tell from a transient
+    // liveness probe's or an unmarked cleanup's brief hold, so no
+    // verdict is owed before the spawned child's own claim window
+    // arbitrates them: the hold still standing when the claim dies
+    // reports the unverified peer below, and one that releases takes
+    // the ordinary claim. A failed evidence read needs no claim
+    // attempt — the foreign probe above already surfaces it in every
+    // document state.
     let executable = env::current_exe().map_err(|_| anyhow!("mcp_binary_unavailable"))?;
     let mut child = Command::new(executable)
         .args(serve_args(config)?)
@@ -1201,8 +1199,10 @@ fn start(config: &Path) -> Result<Value> {
             // lease held under a record nobody keeps is an anonymous
             // hold — the peer declares nothing a probe can bind and
             // publishes nothing a caller admits, so the claim can only
-            // ever contend. The same unverified verdict surfaces here
-            // instead of waiting forever on a publication the
+            // ever contend. Whether the hold took the slot mid-claim or
+            // already stood when the spawn went out and outlasted the
+            // child's claim window, the unverified verdict surfaces
+            // here instead of waiting forever on a publication the
             // recordless holder never makes.
             match service_lease_evidence(None, "") {
                 transport::HolderEvidence::Unknown => {
@@ -4680,11 +4680,12 @@ mod tests {
 
     /// Contention with no live record writer is an anonymous hold no
     /// start can wait out: the peer declares nothing a probe can bind
-    /// and publishes nothing a caller admits, so a spawned child could
-    /// only ever die on the same contended slot — exactly the
-    /// recordless successor a pinned stop can hand the slot to before
-    /// `reload` enters `start`. The unverified-peer verdict surfaces
-    /// instead of waiting forever on a publication that never comes.
+    /// and publishes nothing a caller admits — exactly the recordless
+    /// successor a pinned stop can hand the slot to before `reload`
+    /// enters `start`. The spawned child spends its own claim window on
+    /// the same contended slot first, and the unverified-peer verdict
+    /// surfaces once the child dies on the hold instead of waiting
+    /// forever on a publication that never comes.
     #[test]
     fn an_unrecorded_holder_fails_start_as_an_unverified_peer() {
         let _serial = private_state::STATE_ROOT_TEST_LOCK
@@ -4713,6 +4714,39 @@ mod tests {
             error,
             peer_unverified_error().to_string(),
             "the anonymous hold reports the unverified peer"
+        );
+
+        private_state::clear_state_root_override();
+        fs::remove_dir_all(&root).expect("cleanup");
+    }
+
+    /// The anonymous hold a probe reports — a bare lease with no live
+    /// record writer — is also what a concurrent liveness probe or an
+    /// unmarked cleanup briefly takes: the evidence cannot tell a
+    /// permanent squatter from a hold about to release, so no verdict
+    /// is owed before the claim's own retry window arbitrates them. A
+    /// recordless hold that releases inside the window takes the
+    /// ordinary claim; only one still standing when the window ends —
+    /// the persistent hold the start test above keeps — reports the
+    /// unverified peer.
+    #[test]
+    fn a_transient_anonymous_hold_is_waited_out_by_the_claim() {
+        let _serial = private_state::STATE_ROOT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let root = state_root("claim-transient-anonymous");
+        // The transient anonymous hold: the slot owned with nothing
+        // naming the owner — a liveness probe's or unmarked cleanup's
+        // shape, released well inside the claim's absorption window.
+        let probe = hold_lease(&root);
+        let claim_root = root.clone();
+        let claim = thread::spawn(move || claim_service_lease(&claim_root));
+        thread::sleep(Duration::from_millis(200));
+        drop(probe);
+        let claimed = claim.join().expect("claim thread");
+        assert!(
+            claimed.is_ok(),
+            "the claim waits a transient anonymous hold out instead of dying on it"
         );
 
         private_state::clear_state_root_override();
