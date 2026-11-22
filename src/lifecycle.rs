@@ -908,6 +908,43 @@ fn status() -> Value {
     let running = matches!(service_readiness(), transport::ConnectorHealth::Ready);
     json!({"service":"flr","state":if running {"running"} else {"stopped"}})
 }
+
+/// The stopped result once `stop` is done: `stopped` alone while the
+/// slot is free or verifiably re-owned — a published document or a live
+/// declaring record both name their holder — and carrying the
+/// unverified handoff when the lease still stands under an anonymous
+/// hold: nothing published, no declaring record, so the new holder can
+/// never be verified and a spawned child could never claim the slot.
+/// `reload` reads the marker and reports the occupied, unverified slot
+/// instead of waiting on a publication the anonymous holder may never
+/// make. `document` is the pinned generation's own discovery while one
+/// was pinned: a record still declaring it is a teardown in flight, not
+/// a handoff — and a document naming another generation is a published
+/// successor, never the anonymous one.
+fn stopped_result(document: Option<&transport::DiscoveryDocument>) -> Value {
+    let generation = document.map(|pinned| pinned.generation.as_str());
+    let endpoint = document
+        .map(|pinned| pinned.endpoint.as_str())
+        .unwrap_or_default();
+    let still_pinned_or_empty = match document {
+        Some(pinned) => current().is_none_or(|now| now.generation == pinned.generation),
+        None => current().is_none(),
+    };
+    if service_lease_held() == Some(true)
+        && still_pinned_or_empty
+        && !foreign_discovery_published()
+        && declared_holder(generation.unwrap_or_default(), endpoint) != Some(true)
+        && matches!(
+            service_lease_evidence(generation, endpoint),
+            transport::HolderEvidence::Unknown
+        )
+    {
+        json!({"service":"flr","state":"stopped","handoff":"unverified"})
+    } else {
+        status()
+    }
+}
+
 /// Whether a refused try-lock is lease contention on this platform. fs2
 /// reports contention as the raw OS error — `EWOULDBLOCK` on unix,
 /// `ERROR_LOCK_VIOLATION` on Windows — and not every platform maps it to
@@ -1170,7 +1207,7 @@ fn stop() -> Result<Value> {
                     Some(true) => {}
                     Some(false) => {
                         clean_stale_generation(&document.generation);
-                        return Ok(status());
+                        return Ok(stopped_result(Some(&document)));
                     }
                     None => return Err(evidence_unavailable_error()),
                 }
@@ -1225,7 +1262,7 @@ fn stop() -> Result<Value> {
             None => match service_lease_held() {
                 Some(false) => {
                     clean_stale_foreign_discovery();
-                    return Ok(status());
+                    return Ok(stopped_result(None));
                 }
                 None => return Err(evidence_unavailable_error()),
                 Some(true) => match foreign_document_verdict() {
@@ -1248,7 +1285,7 @@ fn stop() -> Result<Value> {
             Some(true) => {}
             Some(false) => {
                 clean_stale_generation(&document.generation);
-                return Ok(status());
+                return Ok(stopped_result(Some(&document)));
             }
             None => return Err(evidence_unavailable_error()),
         }
@@ -1259,7 +1296,7 @@ fn stop() -> Result<Value> {
         if current().is_some_and(|now| now.generation != document.generation)
             || foreign_discovery_published()
         {
-            return Ok(status());
+            return Ok(stopped_result(Some(&document)));
         }
         // The control token crosses only the connection the generation
         // proved itself on — the bound exchange re-proves on its own
@@ -1305,13 +1342,13 @@ fn stop() -> Result<Value> {
                     Some(true) => {}
                     Some(false) => {
                         clean_stale_generation(&document.generation);
-                        return Ok(status());
+                        return Ok(stopped_result(Some(&document)));
                     }
                     None => return Err(evidence_unavailable_error()),
                 }
                 match current() {
                     Some(now) if now.generation != document.generation => {
-                        return Ok(status());
+                        return Ok(stopped_result(Some(&document)));
                     }
                     Some(_)
                         if transport::prove_service_generation(
@@ -1360,14 +1397,14 @@ fn stop() -> Result<Value> {
                     Some(true) => {}
                     Some(false) => {
                         clean_stale_generation(&document.generation);
-                        return Ok(status());
+                        return Ok(stopped_result(Some(&document)));
                     }
                     None => return Err(evidence_unavailable_error()),
                 }
                 if current().is_some_and(|now| now.generation != document.generation)
                     || foreign_discovery_published()
                 {
-                    return Ok(status());
+                    return Ok(stopped_result(Some(&document)));
                 }
                 match service_lease_evidence(Some(document.generation.as_str()), &document.endpoint)
                 {
@@ -1407,10 +1444,12 @@ fn stop() -> Result<Value> {
                                     Some(document.generation.as_str()),
                                     &document.endpoint,
                                 ) {
-                                    transport::HolderEvidence::Other => return Ok(status()),
+                                    transport::HolderEvidence::Other => {
+                                        return Ok(stopped_result(Some(&document)));
+                                    }
                                     transport::HolderEvidence::Free => {
                                         clean_stale_generation(&document.generation);
-                                        return Ok(status());
+                                        return Ok(stopped_result(Some(&document)));
                                     }
                                     transport::HolderEvidence::Inconclusive => {
                                         return Err(evidence_unavailable_error());
@@ -1429,7 +1468,7 @@ fn stop() -> Result<Value> {
                                                 &document.endpoint,
                                             ) == Some(false)
                                         {
-                                            return Ok(status());
+                                            return Ok(stopped_result(Some(&document)));
                                         }
                                     }
                                 }
@@ -1440,7 +1479,9 @@ fn stop() -> Result<Value> {
                             // peer left the slot to whatever holds it
                             // now, and the pending stop completes on
                             // the handoff.
-                            transport::PeerProof::Absent => return Ok(status()),
+                            transport::PeerProof::Absent => {
+                                return Ok(stopped_result(Some(&document)));
+                            }
                             // No conclusive answer — a stalled or
                             // timed-out challenge. The peer can still
                             // hold the lease and keep serving, so
@@ -1453,7 +1494,7 @@ fn stop() -> Result<Value> {
                                     && declared_holder(&document.generation, &document.endpoint)
                                         == Some(false)
                                 {
-                                    return Ok(status());
+                                    return Ok(stopped_result(Some(&document)));
                                 }
                                 thread::sleep(Duration::from_millis(25));
                                 continue;
@@ -1464,10 +1505,10 @@ fn stop() -> Result<Value> {
                     // handoff is established and the pending stop ends
                     // here, exactly as the acknowledged drain ends on
                     // the same declaration.
-                    transport::HolderEvidence::Other => return Ok(status()),
+                    transport::HolderEvidence::Other => return Ok(stopped_result(Some(&document))),
                     transport::HolderEvidence::Free => {
                         clean_stale_generation(&document.generation);
-                        return Ok(status());
+                        return Ok(stopped_result(Some(&document)));
                     }
                     transport::HolderEvidence::Inconclusive => {
                         return Err(evidence_unavailable_error());
@@ -1495,12 +1536,12 @@ fn stop() -> Result<Value> {
                     Some(true) => {}
                     Some(false) => {
                         clean_stale_generation(&document.generation);
-                        return Ok(status());
+                        return Ok(stopped_result(Some(&document)));
                     }
                     None => return Err(evidence_unavailable_error()),
                 }
                 if current().is_some_and(|now| now.generation != document.generation) {
-                    return Ok(status());
+                    return Ok(stopped_result(Some(&document)));
                 }
                 // A holder keeping a record no reader admits is a
                 // permanent state-root failure, not a transient refusal
@@ -1513,7 +1554,7 @@ fn stop() -> Result<Value> {
                     transport::HolderEvidence::Inconclusive => {
                         return Err(evidence_unavailable_error());
                     }
-                    transport::HolderEvidence::Other => return Ok(status()),
+                    transport::HolderEvidence::Other => return Ok(stopped_result(Some(&document))),
                     _ => {}
                 }
                 // The retained declaration's loss resolves the
@@ -1528,7 +1569,7 @@ fn stop() -> Result<Value> {
                 if pinned_declared
                     && declared_holder(&document.generation, &document.endpoint) == Some(false)
                 {
-                    return Ok(status());
+                    return Ok(stopped_result(Some(&document)));
                 }
                 // The pending upgrade revalidation survives the bound
                 // exchange's loss: a closed endpoint earns every retry
@@ -1544,7 +1585,7 @@ fn stop() -> Result<Value> {
                         transport::PeerProof::Absent
                     )
                 {
-                    return Ok(status());
+                    return Ok(stopped_result(Some(&document)));
                 }
                 thread::sleep(Duration::from_millis(25));
             }
@@ -1626,7 +1667,7 @@ fn stop() -> Result<Value> {
         thread::sleep(Duration::from_millis(25));
     }
     clean_stale_generation(&document.generation);
-    Ok(json!({"service":"flr","state":"stopped"}))
+    Ok(stopped_result(Some(&document)))
 }
 
 /// The supervised entry: `flr serve --config <services.toml>` in the
@@ -1670,7 +1711,16 @@ pub fn execute(action: &str, config: Option<&Path>) -> Result<Value> {
         ("stop", _) => stop(),
         ("status", _) => Ok(status()),
         ("reload", Some(config)) => {
-            stop()?;
+            let stopped = stop()?;
+            // A stop that ended on the handoff to a holder nothing can
+            // verify — an anonymous lease hold with no published
+            // document and no declaring record — leaves the slot
+            // occupied by an unverifiable peer: a spawned child could
+            // never claim it, so the reload reports the verdict now
+            // instead of waiting on a publication that may never come.
+            if stopped["handoff"] == "unverified" {
+                return Err(peer_unverified_error());
+            }
             start(config)
         }
         ("start" | "reload", None) => Err(anyhow!("flr_config_required")),
@@ -5782,5 +5832,52 @@ mod tests {
         server.join().expect("fixture server");
         private_state::clear_state_root_override();
         fs::remove_dir_all(&root).expect("cleanup");
+    }
+
+    /// The recordless handoff a pinned stop ends on must survive into
+    /// the stop result: `reload` proceeds to `start` on a plain
+    /// `stopped`, and a child spawned under a successor that keeps the
+    /// lease on a bare hold — no record, no publication — can never
+    /// claim the slot, so the start would wait forever on a
+    /// publication the recordless successor never makes. The preserved
+    /// handoff fails the reload as the occupied, unverified peer
+    /// instead.
+    #[test]
+    fn a_recordless_handoff_fails_the_reload_as_unverified() {
+        let _serial = private_state::STATE_ROOT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let root = state_root("reload-recordless");
+        let peer_key = "c".repeat(64);
+        let (port, accepts, halt, server) = proving_stall_then_recordless_handoff(&root, &peer_key);
+        // The fixture takes its bare hold inside its own thread: wait
+        // for the slot to stand before the reload runs.
+        for _ in 0..400 {
+            if service_lease_held() == Some(true) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        publish(&root, &fixture_document(port));
+        let (config_root, config) = fixture("reload-config", b"");
+
+        let error = execute("reload", Some(&config))
+            .expect_err("the occupied, unverified slot fails the reload");
+        assert_eq!(
+            error.to_string(),
+            peer_unverified_error().to_string(),
+            "the reload reports the occupied, unverified slot"
+        );
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            3,
+            "the pin, the bound proof and the stalled follow-up were the whole exchange"
+        );
+
+        halt.store(true, Ordering::SeqCst);
+        server.join().expect("fixture server");
+        private_state::clear_state_root_override();
+        fs::remove_dir_all(&root).expect("cleanup");
+        fs::remove_dir_all(&config_root).expect("cleanup");
     }
 }
