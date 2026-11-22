@@ -1149,6 +1149,18 @@ fn start(config: &Path) -> Result<Value> {
         ForeignVerdict::Inconclusive => return Err(evidence_unavailable_error()),
         ForeignVerdict::Pending => {}
     }
+    // A slot held under a record nobody keeps — the record lease free,
+    // no live writer behind whatever bytes the record still carries —
+    // is an anonymous hold no wait can resolve: nothing names the
+    // holder, so no publication can be waited on for it and a spawned
+    // child could only die on the same hold. The unverified-peer
+    // verdict the foreign probe returns for a holder it cannot bind
+    // surfaces here instead of spending a claim attempt on the answer.
+    match service_lease_evidence(None, "") {
+        transport::HolderEvidence::Unknown => return Err(peer_unverified_error()),
+        transport::HolderEvidence::Inconclusive => return Err(evidence_unavailable_error()),
+        _ => {}
+    }
     let executable = env::current_exe().map_err(|_| anyhow!("mcp_binary_unavailable"))?;
     let mut child = Command::new(executable)
         .args(serve_args(config)?)
@@ -1184,6 +1196,22 @@ fn start(config: &Path) -> Result<Value> {
                 ForeignVerdict::Unverified => return Err(peer_unverified_error()),
                 ForeignVerdict::Inconclusive => return Err(evidence_unavailable_error()),
                 ForeignVerdict::Pending => {}
+            }
+            // The child died on a slot the state root cannot name: a
+            // lease held under a record nobody keeps is an anonymous
+            // hold — the peer declares nothing a probe can bind and
+            // publishes nothing a caller admits, so the claim can only
+            // ever contend. The same unverified verdict surfaces here
+            // instead of waiting forever on a publication the
+            // recordless holder never makes.
+            match service_lease_evidence(None, "") {
+                transport::HolderEvidence::Unknown => {
+                    return Err(peer_unverified_error());
+                }
+                transport::HolderEvidence::Inconclusive => {
+                    return Err(evidence_unavailable_error());
+                }
+                _ => {}
             }
         }
         thread::sleep(Duration::from_millis(25));
@@ -2854,14 +2882,18 @@ mod tests {
                         // The first follow-up: the socket stays held
                         // and silent past the proof's own bound — a
                         // live holder whose challenge only ever times
-                        // out — then the peer exits with the port
-                        // while the slot passes to a recordless
-                        // successor's bare hold.
+                        // out — then the peer exits with the port.
                         thread::sleep(Duration::from_secs(4));
-                        drop(stream);
-                        drop(listener.take());
+                        // The slot changes hands before the stalled
+                        // socket closes: the recordless successor's
+                        // bare hold is already in place when the close
+                        // reaches the caller, and it stays held until
+                        // the test releases it — so no probe can ever
+                        // sample the slot between owners.
                         drop(lease.take());
                         successor = Some(hold_lease(&root));
+                        drop(listener.take());
+                        drop(stream);
                         break;
                     }
                     let _ = write!(
@@ -4642,6 +4674,47 @@ mod tests {
         );
 
         server.join().expect("fixture server");
+        private_state::clear_state_root_override();
+        fs::remove_dir_all(&root).expect("cleanup");
+    }
+
+    /// Contention with no live record writer is an anonymous hold no
+    /// start can wait out: the peer declares nothing a probe can bind
+    /// and publishes nothing a caller admits, so a spawned child could
+    /// only ever die on the same contended slot — exactly the
+    /// recordless successor a pinned stop can hand the slot to before
+    /// `reload` enters `start`. The unverified-peer verdict surfaces
+    /// instead of waiting forever on a publication that never comes.
+    #[test]
+    fn an_unrecorded_holder_fails_start_as_an_unverified_peer() {
+        let _serial = private_state::STATE_ROOT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let root = state_root("start-unverified-peer");
+        // A bare hold: the slot is owned and nothing names the owner —
+        // no record lease, no record, no publication.
+        let _lease = hold_lease(&root);
+
+        let config = root.join("services.toml");
+        fs::write(&config, b"").expect("config");
+        let outcome = thread::spawn(move || start(&config));
+        for _ in 0..200 {
+            if outcome.is_finished() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        let error = outcome
+            .join()
+            .expect("start thread")
+            .expect_err("the anonymous hold must not hang the start")
+            .to_string();
+        assert_eq!(
+            error,
+            peer_unverified_error().to_string(),
+            "the anonymous hold reports the unverified peer"
+        );
+
         private_state::clear_state_root_override();
         fs::remove_dir_all(&root).expect("cleanup");
     }
