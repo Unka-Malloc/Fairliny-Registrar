@@ -1,23 +1,28 @@
 # Fairliny-Registrar
 
-A generic, registration-based MCP service dispatcher. Any host registers
-named tool services — an ordered catalog of closed input schemas plus a
-handler backend — and the dispatcher serves their union catalog over
-authenticated MCP: stdio for embedding, numeric-loopback HTTP for local
-callers behind per-caller ephemeral bearer tokens.
+Fairliny-Registrar is a registration-based MCP service dispatcher. Each
+host declares named services with a catalog of closed tool input schemas,
+a caller allowlist, and a handler backend. The dispatcher serves the combined
+catalog over stdio or loopback HTTP with per-caller ephemeral bearer tokens.
 
-The machinery is a service-neutral dispatcher core, generalized so it
-carries no host or agent semantics of its own. `flr` is the standalone
-binary that serves declaratively-registered services from a TOML file.
+## Quick Usage
 
-```text
-flr serve --config services.toml [--home <dir>]   # foreground
-flr service start --config services.toml          # detached
-flr service status|stop|reload
-flr connector --caller <provider>                 # stdio bridge for a caller
+```sh
+flr serve --config services.toml          # foreground
+flr service start --config services.toml  # detached
+flr service status
+flr service reload --config services.toml
+flr service stop
+flr connector --caller caller-a           # stdio bridge for an admitted caller
 ```
 
-## The model
+The service and connector must use the same state directory. To override
+the default, set `FLR_HOME` or pass `--home` to each command.
+
+The [integration guide](docs/integration-modes.md) covers the Rust SDK,
+`services.toml`, and service presets.
+
+## Key Capabilities
 
 - **Registration** — a service name + version, an ordered tool catalog, a
   caller allowlist, a handler backend, and an optional control-channel
