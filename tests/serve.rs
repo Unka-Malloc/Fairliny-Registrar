@@ -961,14 +961,18 @@ fn the_loopback_boundary_enforces_its_admission_contract() {
     let json = ("content-type", "application/json");
     let revision = ("mcp-protocol-version", "2025-06-18");
     let bearer_header = bearer(token);
-    let auth = ("authorization", bearer_header.as_str());
+    let authorization = ("authorization", bearer_header.as_str());
 
     // Exact Host: absent, or anything but the numeric loopback address.
-    let (status, _) = raw_post(address, &[auth, json, revision], initialize_body);
+    let (status, _) = raw_post(address, &[authorization, json, revision], initialize_body);
     assert_eq!(status, 400, "a missing Host must be refused");
     for wrong in ["localhost", "127.0.0.1", "example.com"] {
         let host = ("host", wrong);
-        let (status, _) = raw_post(address, &[host, auth, json, revision], initialize_body);
+        let (status, _) = raw_post(
+            address,
+            &[host, authorization, json, revision],
+            initialize_body,
+        );
         assert_eq!(status, 400, "Host '{wrong}' must be refused");
     }
     let host = ("host", address);
@@ -979,7 +983,7 @@ fn the_loopback_boundary_enforces_its_admission_contract() {
         &[
             host,
             ("origin", "http://attacker.example"),
-            auth,
+            authorization,
             json,
             revision,
         ],
@@ -1000,24 +1004,33 @@ fn the_loopback_boundary_enforces_its_admission_contract() {
     // An unsupported mcp-protocol-version is refused before session logic.
     let (status, _) = raw_post(
         address,
-        &[host, auth, json, ("mcp-protocol-version", "1999-01-01")],
+        &[
+            host,
+            authorization,
+            json,
+            ("mcp-protocol-version", "1999-01-01"),
+        ],
         initialize_body,
     );
     assert_eq!(status, 400, "an unsupported revision must be refused");
 
     // The well-formed handshake is admitted and mints a session.
-    let (status, headers) = raw_post(address, &[host, auth, json, revision], initialize_body);
+    let (status, headers) = raw_post(
+        address,
+        &[host, authorization, json, revision],
+        initialize_body,
+    );
     assert_eq!(status, 200, "the handshake must succeed");
     let session = headers["mcp-session-id"].as_str();
 
     // A session id is caller-bound: another admitted caller holding it is
     // still a 404, and an invented id is equally foreign.
     let other_bearer = bearer(other_token);
-    let other_auth = ("authorization", other_bearer.as_str());
+    let other_authorization = ("authorization", other_bearer.as_str());
     let session_header = ("mcp-session-id", session);
     let (status, _) = raw_post(
         address,
-        &[host, other_auth, json, revision, session_header],
+        &[host, other_authorization, json, revision, session_header],
         list_body,
     );
     assert_eq!(status, 404, "a foreign session id must be refused");
@@ -1025,7 +1038,7 @@ fn the_loopback_boundary_enforces_its_admission_contract() {
         address,
         &[
             host,
-            auth,
+            authorization,
             json,
             revision,
             ("mcp-session-id", "f".repeat(32).as_str()),
@@ -1037,7 +1050,7 @@ fn the_loopback_boundary_enforces_its_admission_contract() {
     // A well-formed POST on the admitted session is served.
     let (status, _) = raw_post(
         address,
-        &[host, auth, json, revision, session_header],
+        &[host, authorization, json, revision, session_header],
         list_body,
     );
     assert_eq!(status, 200, "a session-bound call must succeed");
@@ -1163,16 +1176,20 @@ fn bearer_auth_fails_closed_on_every_loopback_route() {
         format!("bearer {token}"),
         "Bearer".to_owned(),
     ] {
-        let auth = ("authorization", header.as_str());
-        let (status, _) = raw_post(address, &[host, auth, json, revision], initialize_body);
+        let authorization = ("authorization", header.as_str());
+        let (status, _) = raw_post(
+            address,
+            &[host, authorization, json, revision],
+            initialize_body,
+        );
         assert_eq!(status, 401, "authorization '{header}' must be refused");
     }
 
     // A caller bearer is not the control credential: the stop route refuses
     // it exactly like a wrong token, and the service stays up.
     let bearer = format!("Bearer {token}");
-    let auth = ("authorization", bearer.as_str());
-    let (status, _) = raw_request("POST", address, "/control/stop", &[host, auth], "");
+    let authorization = ("authorization", bearer.as_str());
+    let (status, _) = raw_request("POST", address, "/control/stop", &[host, authorization], "");
     assert_eq!(status, 401, "a caller token is not the control token");
 
     // With a valid bearer the route logic does run: an unknown path is a
@@ -1181,7 +1198,7 @@ fn bearer_auth_fails_closed_on_every_loopback_route() {
         "POST",
         address,
         "/elsewhere",
-        &[host, auth, json, revision],
+        &[host, authorization, json, revision],
         initialize_body,
     );
     assert_eq!(status, 404, "an authenticated unknown path is a 404");
@@ -1189,7 +1206,7 @@ fn bearer_auth_fails_closed_on_every_loopback_route() {
         "DELETE",
         address,
         "/mcp",
-        &[host, auth, session_header, revision],
+        &[host, authorization, session_header, revision],
         "",
     );
     assert_eq!(status, 404, "an authenticated close reaches the route");
@@ -1206,16 +1223,20 @@ fn bearer_auth_fails_closed_on_every_loopback_route() {
         .expect("a numeric loopback endpoint");
     let fresh_token = renewed["tokens"]["fixture"].as_str().unwrap();
     let host = ("host", address);
-    let (status, _) = raw_post(address, &[host, auth, json, revision], initialize_body);
+    let (status, _) = raw_post(
+        address,
+        &[host, authorization, json, revision],
+        initialize_body,
+    );
     assert_eq!(
         status, 401,
         "a previous generation's bearer must be refused"
     );
     let fresh_bearer = format!("Bearer {fresh_token}");
-    let fresh_auth = ("authorization", fresh_bearer.as_str());
+    let fresh_authorization = ("authorization", fresh_bearer.as_str());
     let (status, headers) = raw_post(
         address,
-        &[host, fresh_auth, json, revision],
+        &[host, fresh_authorization, json, revision],
         initialize_body,
     );
     assert_eq!(status, 200, "the current generation's bearer is admitted");

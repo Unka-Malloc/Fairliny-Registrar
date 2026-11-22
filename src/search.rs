@@ -1093,9 +1093,9 @@ mod tests {
 
     #[test]
     fn tokenizer_normalizes_names_and_removes_function_words() {
-        let tokens = tokenize("inputSchema");
-        assert!(tokens.contains(&"input".to_owned()));
-        assert!(tokens.contains(&"schema".to_owned()));
+        let parts = tokenize("inputSchema");
+        assert!(parts.contains(&"input".to_owned()));
+        assert!(parts.contains(&"schema".to_owned()));
         let wide = tokenize("删除会话");
         assert!(wide.contains(&"删除".to_owned()));
         assert!(wide.contains(&"会话".to_owned()));
