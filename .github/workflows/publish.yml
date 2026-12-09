@@ -1,24 +1,56 @@
 name: Publish
 
-# Only the default-branch workflow receives the trusted publishing identity.
 on:
-  workflow_run:
-    workflows: [Verify]
-    types: [completed]
+  push:
+    tags:
+      - "fairliny-registrar-v[0-9]*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Signed fairliny-registrar-v<version> tag on default branch"
+        required: true
+        type: string
 
 permissions: {}
 
 concurrency:
-  group: publish-${{ github.event.workflow_run.head_branch }}
+  group: publish-${{ inputs.tag || github.ref_name }}
   cancel-in-progress: false
 
 jobs:
+  verify:
+    if: github.event_name == 'push' || github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      sha: ${{ steps.source.outputs.sha }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: refs/tags/${{ inputs.tag || github.ref_name }}
+          persist-credentials: false
+      - name: Record the source commit
+        id: source
+        run: |
+          set -euo pipefail
+          sha=$(git rev-parse HEAD)
+          printf 'sha=%s\n' "$sha" >> "$GITHUB_OUTPUT"
+      - name: Rust toolchain
+        run: rustup component add rustfmt clippy
+      - name: Verify
+        run: ./scripts/verify.sh
+      - name: Package the tagged crate
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          version=$(cargo metadata --locked --no-deps --format-version 1 | jq -er '.packages[] | select(.name == "fairliny-registrar") | .version')
+          test "$TAG" = "fairliny-registrar-v$version"
+          cargo package --locked -p fairliny-registrar
+
   publish:
-    if: >-
-      github.event.workflow_run.conclusion == 'success' &&
-      github.event.workflow_run.event == 'push' &&
-      github.event.workflow_run.head_repository.full_name == github.repository &&
-      startsWith(github.event.workflow_run.head_branch, 'fairliny-registrar-v')
+    needs: [verify]
     runs-on: ubuntu-latest
     environment: release
     permissions:
@@ -32,14 +64,15 @@ jobs:
           mkdir -p "$RUNNER_TEMP/cargo-home" "$RUNNER_TEMP/publish"
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
-          ref: ${{ github.event.workflow_run.head_sha }}
+          ref: refs/tags/${{ inputs.tag || github.ref_name }}
           fetch-depth: 0
           persist-credentials: false
       - name: Bind the verified tag to reviewed source
         working-directory: ${{ runner.temp }}/publish
         env:
-          TAG: ${{ github.event.workflow_run.head_branch }}
-          SHA: ${{ github.event.workflow_run.head_sha }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+          VERIFIED_SHA: ${{ needs.verify.outputs.sha }}
+          EVENT_SHA: ${{ github.event_name == 'push' && github.sha || '' }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           RUSTUP_TOOLCHAIN: 1.95.0
           CARGO_HOME: ${{ runner.temp }}/cargo-home
@@ -47,9 +80,15 @@ jobs:
           set -euo pipefail
           repo="$GITHUB_WORKSPACE"
           case "$TAG" in *[!A-Za-z0-9._+-]*) exit 1 ;; esac
+          case "$TAG" in fairliny-registrar-v[0-9]*) ;; *) exit 1 ;; esac
           git -C "$repo" fetch --no-tags origin "+refs/tags/$TAG:refs/tags/$TAG" "+refs/heads/$DEFAULT_BRANCH:refs/remotes/origin/$DEFAULT_BRANCH"
-          test "$(git -C "$repo" rev-parse "refs/tags/$TAG^{commit}")" = "$SHA"
-          git -C "$repo" merge-base --is-ancestor "$SHA" "refs/remotes/origin/$DEFAULT_BRANCH"
+          sha=$(git -C "$repo" rev-parse HEAD)
+          test "$sha" = "$(git -C "$repo" rev-parse "refs/tags/$TAG^{commit}")"
+          test "$sha" = "$VERIFIED_SHA"
+          if [[ -n "$EVENT_SHA" ]]; then
+            test "$sha" = "$(git -C "$repo" rev-parse "$EVENT_SHA^{commit}")"
+          fi
+          git -C "$repo" merge-base --is-ancestor "$sha" "refs/remotes/origin/$DEFAULT_BRANCH"
           version=$(cargo metadata --locked --no-deps --format-version 1 --manifest-path "$repo/Cargo.toml" | jq -er '.packages[] | select(.name == "fairliny-registrar") | .version')
           test "$TAG" = "fairliny-registrar-v$version"
       - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
