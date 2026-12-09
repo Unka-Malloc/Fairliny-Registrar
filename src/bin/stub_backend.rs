@@ -1,10 +1,8 @@
 //! `flr-stub-backend` — a deterministic framed-protocol fixture.
 //!
-//! A test/support binary, not a service: it speaks the same line-framed
-//! protocol `NativeBackend` drives — one JSON request per stdin line, one
-//! `{protocol, id, workflowId, ok, result}` reply per stdout line — and
-//! echoes the request back inside `result`. It owns no tools, touches no
-//! network and performs no work of its own.
+//! By default this test/support binary echoes bounded-protocol requests over
+//! stdio without touching the network. The process suite explicitly selects
+//! `--embedded` to exercise an isolated downstream host composition instead.
 //!
 //! Fixture vocabulary for integration proofs (all synthetic):
 //! * request `"name": "fixture_hold"` — when `$FLR_STUB_DIR/hold` exists,
@@ -26,6 +24,9 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::thread;
 use std::time::Duration;
+
+#[path = "../../tests/support/embedded_host.rs"]
+mod embedded_host;
 
 fn request_envelope(args: &[Value]) -> Option<Value> {
     args.iter().rev().find_map(|arg| {
@@ -84,6 +85,9 @@ fn execute(request: &Value) -> Value {
 }
 
 fn main() -> ExitCode {
+    if env::args().nth(1).as_deref() == Some("--embedded") {
+        return embedded_host::run();
+    }
     let stdin = std::io::stdin();
     let mut output = std::io::stdout();
     for line in BufReader::new(stdin.lock()).lines() {
@@ -94,6 +98,20 @@ fn main() -> ExitCode {
             continue;
         }
         let reply = match serde_json::from_str::<Value>(&line) {
+            Ok(request) if request["jsonrpc"] == "2.0" => {
+                writeln!(
+                    output,
+                    "{}",
+                    json!({"jsonrpc":"2.0","method":"progress","params":{}})
+                )
+                .unwrap();
+                let id = if request["method"] == "fixture.wrong_id" {
+                    json!("wrong")
+                } else {
+                    request["id"].clone()
+                };
+                json!({"jsonrpc":"2.0","id":id,"result":{"json":request}})
+            }
             Ok(request) => json!({
                 "protocol": request["protocol"],
                 "id": request["id"],

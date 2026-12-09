@@ -243,6 +243,10 @@ where
         &self.definition
     }
 
+    pub(crate) fn catalog(&self) -> &[Value] {
+        &self.catalog
+    }
+
     pub fn handle(
         &self,
         session: &McpSessionState,

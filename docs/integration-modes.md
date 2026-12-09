@@ -71,9 +71,62 @@ fn main() -> anyhow::Result<()> {
 - Use `InProcessBackend` when the handler is Rust code in the same process.
 - Use `NativeBackend` with a `NativeSpec` when the handler is a child
   program speaking the bounded framed protocol over its own stdio.
-- `serve_stdio` is the raw engine loop. For the authenticated loopback HTTP
-  boundary, hand the same `(McpServerDefinition, Dispatcher)` pair to
-  `transport::HttpService::start`.
+- `serve_stdio` is the raw engine loop. For an in-process authenticated HTTP
+  listener use `transport::HttpService::start(dispatcher, definition, context_headers)`.
+  A custom `McpApplication` instead uses `HttpService::start_embedded(spec)`.
+  The returned handle owns the listener and drains it on drop. Use a dedicated
+  state root; do not start a second supervisor against a live deployment.
+
+### A host-owned executable
+
+Install `private_state::set_state_root_override(root)` in every participating
+process. If discovery needs a different basename, install
+`private_state::set_state_layout(StateLayout { root, discovery_filename })`
+instead. Root and filename must agree across invocations. Only nonsecret
+metadata is exposed by `ConnectorDiscovery` accessors: never copy credentials
+out of discovery to build an HTTP client.
+
+```rust,no_run
+use fairliny_registrar::{CallerContext, McpApplication, McpServerDefinition,
+    ContextField, lifecycle::EmbeddedLifecycleConfig, transport::EmbeddedServiceSpec};
+
+fn service<A>(action: &str, build: impl FnOnce() -> anyhow::Result<A>,
+              definition: McpServerDefinition) -> anyhow::Result<serde_json::Value>
+where A: McpApplication + 'static, A::CallerContext: From<CallerContext> {
+    let lifecycle = EmbeddedLifecycleConfig {
+        approved_digest_env: "EXAMPLE_APPROVED_DIGEST",
+        serve_args: vec!["service".into(), "serve".into()],
+    };
+    lifecycle.execute(action, || {
+        let mut spec = EmbeddedServiceSpec::new(build()?, definition, vec!["caller-a".into()]);
+        spec.context_headers.push(ContextField::new("scope", "x-example-scope", "EXAMPLE_SCOPE")?);
+        // These must name actual catalog entries; mark every effect-bearing tool.
+        spec.effect_tools.push("apply".into());
+        spec.control_tools.push("cancel".into());
+        Ok(spec)
+    })
+}
+```
+
+When using registrations, return
+`EmbeddedServiceSpec::from_dispatcher(dispatcher, definition, context_headers)`
+from the builder instead. The custom-application path requires a closed
+catalog and owns any per-tool authorization. The service supplies the verified
+provider, authenticated flag and declared attributes as `CallerContext`.
+
+`service start` launches the same executable with literal `serve_args` and
+passes its measured SHA-256 (also checking any existing approval). `serve`
+checks the approval before invoking the builder. Only the child builds the
+application; `status` and `stop` need neither the catalog nor a backend.
+For example, a successful stop returns `{"ok":true,"status":"stopped","endpoint":null}`.
+
+Call `connector::run_with_options(args, &ConnectorOptions { diagnostic_prefix,
+caller_env_var, definition })` on the connector path. `args` excludes the
+executable and any host subcommand. Use the service's wire definition if its
+revisions or frame bound differ from `flr`. `ConnectorOptions::default()`
+uses `flr` diagnostics and `FLR_CALLER`. In all cases the connector takes its
+context, effect and control policy from owner-only discovery, and proves
+the serving peer before sending credentials or the request.
 
 ## 2. `flr serve` sidecar
 
@@ -151,6 +204,23 @@ Config is validated before anything serves: unknown control tools,
 duplicate tool names across `[[service]]` blocks, non-object or
 non-closed schemas, empty caller lists and malformed backend specs all
 fail startup.
+
+For a standard JSON-RPC 2.0 NDJSON child, this replaces just the backend table:
+
+```toml
+[service.backend]
+program = "example-backend"
+args = ["serve", "--stdio"]
+protocol = "jsonrpc.stdio.v2"
+method = "commands.execute"
+invoke = ["run", "{request}"]
+result_pointer = "/result/json"
+```
+
+The child receives `{"jsonrpc":"2.0","id":"1","method":"commands.execute","params":{"args":[...]}}`.
+Omit `invoke` to send `{name, arguments, caller}` directly as `params`;
+omit `result_pointer` to return `/result` without unwrapping it. A reply
+must echo the string ID; progress notifications do not settle a call.
 
 ## 3. Presets
 

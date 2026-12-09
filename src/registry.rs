@@ -47,7 +47,23 @@ fn valid_context_attribute(value: &str) -> bool {
 }
 
 fn valid_context_header_name(value: &str) -> bool {
-    value.len() >= 2
+    // A context binding must never export authentication or session credentials
+    // to the application, or replace the transport's admission/framing headers.
+    !matches!(
+        value,
+        "authorization"
+            | "proxy-authorization"
+            | "cookie"
+            | "host"
+            | "origin"
+            | "connection"
+            | "content-type"
+            | "content-length"
+            | "transfer-encoding"
+            | "mcp-session-id"
+            | "mcp-protocol-version"
+            | "x-flr-peer-challenge"
+    ) && value.len() >= 2
         && value.len() <= 128
         && value.bytes().next().is_some_and(|b| b.is_ascii_lowercase())
         && value.bytes().all(|byte| {
@@ -474,7 +490,7 @@ impl Registry {
 /// of these either rejects every call (no `properties`, a `required` naming
 /// nothing declared) or is silently treated as closed anyway (open schema):
 /// both are declaration defects refused at startup, never served.
-fn closed_input_schema(schema: &Value) -> bool {
+pub(crate) fn closed_input_schema(schema: &Value) -> bool {
     let Some(properties) = schema.get("properties").and_then(Value::as_object) else {
         return false;
     };

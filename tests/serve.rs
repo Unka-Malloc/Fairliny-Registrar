@@ -193,7 +193,12 @@ env = "FIXTURE_CONVERSATION"
 
 impl Drop for Fixture {
     fn drop(&mut self) {
-        let _ = Command::new(FLR)
+        let mut command = if self.home.join("fixture-listener.json").exists() {
+            self.embedded()
+        } else {
+            Command::new(FLR)
+        };
+        let _ = command
             .args(["service", "stop"])
             .env("FLR_HOME", &self.home)
             .stdout(Stdio::null())
@@ -228,6 +233,161 @@ fn wait_for(path: &Path, what: &str) {
         );
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
+}
+
+impl Fixture {
+    fn embedded(&self) -> Command {
+        let mut command = Command::new(STUB);
+        command
+            .arg("--embedded")
+            .env("FIXTURE_STATE", &self.home)
+            .env_remove("FIXTURE_PAYLOAD_SHA")
+            .env_remove("FIXTURE_SEAT");
+        command
+    }
+
+    fn embedded_status(&self, action: &str) -> Value {
+        let out = self.embedded().args(["service", action]).output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    }
+}
+
+#[test]
+fn embedded_lifecycle_uses_the_selected_approval_and_proven_endpoint() {
+    let fixture = Fixture::new();
+    let stopped = json!({"ok":true,"status":"stopped","endpoint":null});
+    assert_eq!(fixture.embedded_status("status"), stopped);
+    assert!(!fixture.home.exists());
+    for action in ["serve", "start"] {
+        let refused = fixture
+            .embedded()
+            .args(["service", action])
+            .env("FIXTURE_PAYLOAD_SHA", "not-the-approved-digest")
+            .output()
+            .unwrap();
+        assert!(!refused.status.success());
+        assert_eq!(
+            String::from_utf8(refused.stderr).unwrap().trim(),
+            "mcp_payload_not_approved"
+        );
+        assert!(!fixture.home.join("fixture-listener.json").exists());
+    }
+    let started = fixture.embedded_status("start");
+    assert_eq!(started["ok"], true);
+    assert_eq!(started["status"], "running");
+    assert!(fixture.home.join("fixture-listener.json").exists());
+    assert!(!fixture.home.join("discovery.json").exists());
+    assert!(
+        started["endpoint"]
+            .as_str()
+            .unwrap()
+            .starts_with("http://127.0.0.1:")
+    );
+    assert_eq!(fixture.embedded_status("status"), started);
+    assert_eq!(fixture.embedded_status("start"), started);
+    assert_eq!(fixture.embedded_status("stop"), stopped);
+    assert_eq!(fixture.embedded_status("status"), stopped);
+    assert!(!fixture.home.join("fixture-listener.json").exists());
+}
+
+#[test]
+fn embedded_connector_uses_host_options_context_and_never_replays_a_lost_effect() {
+    let fixture = Fixture::new();
+    fixture.embedded_status("start");
+    let absent = fixture
+        .embedded()
+        .env("FLR_CALLER", "seat")
+        .output()
+        .unwrap();
+    assert!(!absent.status.success());
+    assert!(absent.stdout.is_empty());
+    let diagnostic = String::from_utf8(absent.stderr).unwrap();
+    assert!(diagnostic.starts_with("fixture-bridge: "));
+    assert!(diagnostic.contains("FIXTURE_SEAT"));
+    let mut child = fixture
+        .embedded()
+        .env("FIXTURE_SEAT", "seat")
+        .env("FIXTURE_TAG", "blue")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    let init = exchange(
+        &mut input,
+        &mut output,
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize",
+        "params":{"protocolVersion":"2030-01-01","capabilities":{},"clientInfo":{"name":"fixture","version":"1"}}}),
+    );
+    assert_eq!(init["result"]["protocolVersion"], "2030-01-01");
+    let call = |id, name: &str| json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":{}}});
+    let lost = exchange(&mut input, &mut output, call(2, "apply"));
+    assert_eq!(lost["error"]["data"]["reasonCode"], "mcp_outcome_unknown");
+    assert_eq!(lost["error"]["data"]["requestMayHaveExecuted"], true);
+    assert_eq!(lost["error"]["data"]["retryable"], false);
+    let observed = exchange(&mut input, &mut output, call(3, "control"));
+    assert_eq!(
+        observed["result"]["structuredContent"],
+        json!({"count":1,"authenticated":true,"id":"seat","attrs":{"tag":"blue"}})
+    );
+    drop(input);
+    assert!(child.wait().unwrap().success());
+    assert_eq!(fixture.embedded_status("stop")["status"], "stopped");
+}
+
+#[test]
+fn jsonrpc_native_backend_uses_declared_methods_parameters_and_result_pointer() {
+    let tools = [
+        ("direct", "fixture.direct", ""),
+        (
+            "wrapped",
+            "fixture.wrapped",
+            "invoke = [\"run\", \"{request}\"]\nresult_pointer = \"/result/json\"",
+        ),
+        ("uncertain", "fixture.wrong_id", ""),
+    ]
+    .into_iter()
+    .map(|(name, method, options)| {
+        let service = service_block(name, "\"fixture\"", "", &tool(name, true));
+        service.replace("flr.stdio.v1", "jsonrpc.stdio.v2").replace(
+            "invoke = [\"echo\", \"{request}\"]",
+            &format!("method = \"{method}\"\n{options}"),
+        )
+    })
+    .collect::<String>();
+    let fixture = Fixture::with_config(Some(tools));
+    fixture.lifecycle("start");
+    let mut child = fixture.connector("fixture");
+    let mut input = child.stdin.take().unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    initialize(&mut input, &mut output);
+    let mut call = |id, name: &str| {
+        exchange(&mut input,&mut output,
+        json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":{"text":"hello"}}}))["result"]["structuredContent"].clone()
+    };
+    let envelope = |name: &str| json!({"name":name,"arguments":{"text":"hello"},"caller":{"providerId":"fixture"}});
+    assert_eq!(
+        call(2, "direct"),
+        json!({"json":{"jsonrpc":"2.0","id":"1","method":"fixture.direct","params":envelope("direct")}})
+    );
+    let wrapped = call(3, "wrapped");
+    assert_eq!(wrapped["method"], "fixture.wrapped");
+    assert_eq!(wrapped["params"]["args"][0], "run");
+    assert_eq!(
+        serde_json::from_str::<Value>(wrapped["params"]["args"][1].as_str().unwrap()).unwrap(),
+        envelope("wrapped")
+    );
+    let refused = call(4, "uncertain");
+    assert_eq!(refused["reasonCode"], "mcp_outcome_unknown");
+    assert_eq!(refused["retryable"], false);
+    drop(input);
+    assert!(child.wait().unwrap().success());
 }
 
 #[test]

@@ -7,7 +7,8 @@
 
 use crate::config;
 use crate::private_state;
-use crate::transport::{self, HttpService};
+use crate::transport::{self, EmbeddedServiceSpec, HttpService};
+use crate::{CallerContext, McpApplication};
 use anyhow::{Result, anyhow};
 use fs2::FileExt;
 use serde_json::{Value, json};
@@ -71,15 +72,21 @@ fn consent_holds(measured: &str, approved: Option<&str>) -> Result<()> {
     }
 }
 
-fn check_approved_payload() -> Result<()> {
-    let approved = env::var(APPROVED_DIGEST_ENV).ok();
-    let approved = approved.as_deref().filter(|value| !value.is_empty());
-    if approved.is_none() {
-        return Ok(());
+fn approved_payload(key: &str) -> Result<Option<String>> {
+    match env::var(key) {
+        Err(env::VarError::NotPresent) => Ok(None),
+        Ok(value) if !value.is_empty() => Ok(Some(value)),
+        _ => Err(anyhow!("mcp_payload_not_approved")),
     }
+}
+
+fn check_approved_payload(key: &str) -> Result<()> {
+    let Some(approved) = approved_payload(key)? else {
+        return Ok(());
+    };
     let executable = env::current_exe().map_err(|_| anyhow!("mcp_binary_unavailable"))?;
     let measured = digest_file(&executable)?;
-    consent_holds(&measured, approved)
+    consent_holds(&measured, Some(&approved))
 }
 
 fn current() -> Option<transport::DiscoveryDocument> {
@@ -851,16 +858,21 @@ fn clean_stale_foreign_discovery() {
 /// that proves the generation but predates bound exchanges — live, yet
 /// unable to carry this binary's requests — can be told apart from an
 /// ordinary not-yet-ready instead of reading as a startup window.
-fn service_readiness() -> transport::ConnectorHealth {
+fn service_readiness() -> (transport::ConnectorHealth, Option<String>) {
     let Some(document) = current() else {
-        return transport::ConnectorHealth::Unavailable;
+        return (transport::ConnectorHealth::Unavailable, None);
     };
     let Some((caller, _)) = document.tokens.iter().next() else {
-        return transport::ConnectorHealth::Unavailable;
+        return (transport::ConnectorHealth::Unavailable, None);
     };
-    transport::load_connector_discovery(caller)
-        .map(|discovery| transport::connector_health(&discovery))
-        .unwrap_or(transport::ConnectorHealth::Unavailable)
+    let caller = caller.clone();
+    match document.for_caller(&caller) {
+        Ok(identity) => (
+            transport::connector_health(&identity),
+            Some(identity.endpoint),
+        ),
+        Err(_) => (transport::ConnectorHealth::Unavailable, None),
+    }
 }
 
 /// Whether the closing-socket peer's upgrade verdict still stands once
@@ -904,9 +916,43 @@ fn closing_peer_upgrade() -> bool {
         )
 }
 
-fn status() -> Value {
-    let running = matches!(service_readiness(), transport::ConnectorHealth::Ready);
-    json!({"service":"flr","state":if running {"running"} else {"stopped"}})
+#[derive(Debug)]
+enum LifecycleStatus {
+    Running(String),
+    Stopped,
+    UnverifiedHandoff,
+}
+
+impl LifecycleStatus {
+    fn label(&self) -> &'static str {
+        match self {
+            Self::Running(_) => "running",
+            _ => "stopped",
+        }
+    }
+
+    fn json(&self, embedded: bool) -> Value {
+        let mut value = if embedded {
+            let endpoint = match self {
+                Self::Running(endpoint) => Some(endpoint),
+                _ => None,
+            };
+            json!({"ok":true,"status":self.label(),"endpoint":endpoint})
+        } else {
+            json!({"service":"flr","state":self.label()})
+        };
+        if matches!(self, Self::UnverifiedHandoff) {
+            value["handoff"] = json!("unverified");
+        }
+        value
+    }
+}
+
+fn status() -> LifecycleStatus {
+    match service_readiness() {
+        (transport::ConnectorHealth::Ready, Some(endpoint)) => LifecycleStatus::Running(endpoint),
+        _ => LifecycleStatus::Stopped,
+    }
 }
 
 /// The stopped result once `stop` is done: `stopped` alone while the
@@ -921,7 +967,7 @@ fn status() -> Value {
 /// was pinned: a record still declaring it is a teardown in flight, not
 /// a handoff — and a document naming another generation is a published
 /// successor, never the anonymous one.
-fn stopped_result(document: Option<&transport::DiscoveryDocument>) -> Value {
+fn stopped_result(document: Option<&transport::DiscoveryDocument>) -> LifecycleStatus {
     let generation = document.map(|pinned| pinned.generation.as_str());
     let endpoint = document
         .map(|pinned| pinned.endpoint.as_str())
@@ -939,7 +985,7 @@ fn stopped_result(document: Option<&transport::DiscoveryDocument>) -> Value {
             transport::HolderEvidence::Unknown
         )
     {
-        json!({"service":"flr","state":"stopped","handoff":"unverified"})
+        LifecycleStatus::UnverifiedHandoff
     } else {
         status()
     }
@@ -1121,9 +1167,17 @@ fn serve_args(config: &Path) -> Result<Vec<String>> {
     Ok(args)
 }
 
-fn start(config: &Path) -> Result<Value> {
-    if status()["state"] == "running" {
-        return Ok(status());
+fn start(config: &Path) -> Result<LifecycleStatus> {
+    start_with(None, || serve_args(config))
+}
+
+fn start_with(
+    approved_env: Option<&str>,
+    args: impl FnOnce() -> Result<Vec<String>>,
+) -> Result<LifecycleStatus> {
+    let state = status();
+    if matches!(state, LifecycleStatus::Running(_)) {
+        return Ok(state);
     }
     // A peer that proves the published generation but closes the proven
     // socket predates this binary's bound exchanges: readiness can never
@@ -1160,21 +1214,31 @@ fn start(config: &Path) -> Result<Value> {
     // attempt — the foreign probe above already surfaces it in every
     // document state.
     let executable = env::current_exe().map_err(|_| anyhow!("mcp_binary_unavailable"))?;
-    let mut child = Command::new(executable)
-        .args(serve_args(config)?)
+    let args = args()?;
+    let mut command = Command::new(&executable);
+    if let Some(key) = approved_env {
+        let measured = digest_file(&executable)?;
+        consent_holds(&measured, approved_payload(key)?.as_deref())?;
+        command.env(key, measured);
+    }
+    // The standalone command inherits the external launcher's approval
+    // unchanged. An embedded launcher additionally pins the bytes it spawns.
+    let mut child = command
+        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
         .map_err(|_| anyhow!("mcp_start_failed"))?;
     loop {
-        if status()["state"] == "running" {
-            return Ok(status());
+        let state = status();
+        if matches!(state, LifecycleStatus::Running(_)) {
+            return Ok(state);
         }
         if child.try_wait()?.is_some() {
             // A simultaneous starter can win the exclusive service lease.
             let state = status();
-            if state["state"] == "running" {
+            if matches!(state, LifecycleStatus::Running(_)) {
                 return Ok(state);
             }
             match service_lease_held() {
@@ -1217,7 +1281,7 @@ fn start(config: &Path) -> Result<Value> {
         thread::sleep(Duration::from_millis(25));
     }
 }
-fn stop() -> Result<Value> {
+fn stop() -> Result<LifecycleStatus> {
     // Wait for the owned generation to publish and prove itself, then pin
     // the exchange to it: a refused stop is owed to the generation that
     // refused it, never retargeted at a replacement that acquired the
@@ -1703,10 +1767,26 @@ fn stop() -> Result<Value> {
 /// before serving — the process that answers callers is the approved
 /// payload, or it does not come up at all.
 pub fn serve(config: &Path) -> Result<Value> {
-    check_approved_payload()?;
+    serve_with(APPROVED_DIGEST_ENV, || {
+        let (app, definition, context) = config::load_dispatcher(config)?;
+        Ok(EmbeddedServiceSpec::from_dispatcher(
+            app, definition, context,
+        ))
+    })
+    .map(|state| state.json(false))
+}
+
+fn serve_with<A: McpApplication + 'static>(
+    approved_env: &str,
+    build: impl FnOnce() -> Result<EmbeddedServiceSpec<A>>,
+) -> Result<LifecycleStatus>
+where
+    A::CallerContext: From<CallerContext>,
+{
+    check_approved_payload(approved_env)?;
     // Loading the registrations happens before the lease so a malformed file
     // fails fast instead of claiming the service slot.
-    let (application, definition, context_fields) = config::load_dispatcher(config)?;
+    let spec = build()?;
     let root = private_state::state_root()?;
     private_state::ensure_private_dir(&root)?;
     let lease = claim_service_lease(&root)?;
@@ -1716,18 +1796,69 @@ pub fn serve(config: &Path) -> Result<Value> {
     // anonymous one, and a declaration that fails is a startup failure
     // the detached starter sees rather than a published service that
     // tears itself down.
-    let service = HttpService::start_declared(
-        application,
-        definition,
-        context_fields,
-        |generation, endpoint| declare_lease_holder(&root, generation, endpoint),
-    )?;
+    let service = HttpService::start_declared(spec, |generation, endpoint| {
+        declare_lease_holder(&root, generation, endpoint)
+    })?;
     // Park until the generation's own signal: a control-stop request or the
     // listener thread ending. No poll loop — the signals fire exactly once.
     service.wait_exit();
     drop(service);
     drop(lease);
-    Ok(json!({"service":"flr","state":"stopped"}))
+    Ok(LifecycleStatus::Stopped)
+}
+
+fn stop_for_reload() -> Result<()> {
+    if matches!(stop()?, LifecycleStatus::UnverifiedHandoff) {
+        return Err(peer_unverified_error());
+    }
+    Ok(())
+}
+
+/// Configuration shared by every invocation of an embedded single-binary
+/// service. `serve_args` is literal argv (never a shell command); the host
+/// must select the same private state root in launcher, child and connector.
+pub struct EmbeddedLifecycleConfig {
+    pub approved_digest_env: &'static str,
+    pub serve_args: Vec<String>,
+}
+
+impl EmbeddedLifecycleConfig {
+    /// Execute `start`, `stop`, `status`, `reload` or foreground `serve`.
+    /// Only `serve` calls `build`, after verifying the executable digest.
+    /// Successful results contain `ok`, `status`, `endpoint` (null if not
+    /// running), and `handoff` when a stop observed an unverified successor.
+    pub fn execute<A: McpApplication + 'static>(
+        &self,
+        action: &str,
+        build: impl FnOnce() -> Result<EmbeddedServiceSpec<A>>,
+    ) -> Result<Value>
+    where
+        A::CallerContext: From<CallerContext>,
+    {
+        if self.approved_digest_env.is_empty()
+            || self.approved_digest_env.contains(['\0', '='])
+            || self.serve_args.is_empty()
+        {
+            return Err(anyhow!("mcp_lifecycle_invalid"));
+        }
+        let start = || {
+            start_with(Some(self.approved_digest_env), || {
+                Ok(self.serve_args.clone())
+            })
+        };
+        let state = match action {
+            "start" => start()?,
+            "stop" => stop()?,
+            "reload" => {
+                stop_for_reload()?;
+                start()?
+            }
+            "status" => status(),
+            "serve" => serve_with(self.approved_digest_env, build)?,
+            _ => return Err(anyhow!("mcp_lifecycle_invalid")),
+        };
+        Ok(state.json(true))
+    }
 }
 
 /// `flr service start|stop|status|reload`. `start` and `reload` need the
@@ -1739,21 +1870,19 @@ pub fn execute(action: &str, config: Option<&Path>) -> Result<Value> {
         ("stop", _) => stop(),
         ("status", _) => Ok(status()),
         ("reload", Some(config)) => {
-            let stopped = stop()?;
+            stop_for_reload()?;
             // A stop that ended on the handoff to a holder nothing can
             // verify — an anonymous lease hold with no published
             // document and no declaring record — leaves the slot
             // occupied by an unverifiable peer: a spawned child could
             // never claim it, so the reload reports the verdict now
             // instead of waiting on a publication that may never come.
-            if stopped["handoff"] == "unverified" {
-                return Err(peer_unverified_error());
-            }
             start(config)
         }
         ("start" | "reload", None) => Err(anyhow!("flr_config_required")),
         _ => Err(anyhow!("mcp_lifecycle_invalid")),
     }
+    .map(|state| state.json(false))
 }
 
 #[cfg(test)]
@@ -1947,7 +2076,7 @@ mod tests {
             .join()
             .expect("stop thread")
             .expect("stop resolves once the lease drops");
-        assert_eq!(value["state"], "stopped");
+        assert_eq!(value.label(), "stopped");
         assert_eq!(
             stops.load(Ordering::SeqCst),
             2,
@@ -3066,7 +3195,7 @@ mod tests {
             .join()
             .expect("stop thread")
             .expect("the successor's arrival resolves the pinned stop");
-        assert_eq!(value["state"], "stopped");
+        assert_eq!(value.label(), "stopped");
         assert_eq!(
             stops_b.load(Ordering::SeqCst),
             0,
@@ -3156,7 +3285,7 @@ mod tests {
             "stop must resolve promptly — the released lease makes the stale peer irrelevant"
         );
         let value = outcome.join().expect("stop thread").expect("stop resolves");
-        assert_eq!(value["state"], "stopped");
+        assert_eq!(value.label(), "stopped");
         assert_eq!(
             accepts.load(Ordering::SeqCst),
             0,
@@ -3224,7 +3353,7 @@ mod tests {
             .join()
             .expect("stop thread")
             .expect("stop resolves once the lease drops");
-        assert_eq!(value["state"], "stopped");
+        assert_eq!(value.label(), "stopped");
 
         halt.store(true, Ordering::SeqCst);
         server.join().expect("fixture server");
@@ -3286,7 +3415,7 @@ mod tests {
             .join()
             .expect("stop thread")
             .expect("stop resolves once the generation is lost");
-        assert_eq!(value["state"], "stopped");
+        assert_eq!(value.label(), "stopped");
 
         halt.store(true, Ordering::SeqCst);
         server.join().expect("fixture server");
@@ -3362,7 +3491,7 @@ mod tests {
             .join()
             .expect("stop thread")
             .expect("stop resolves on the live generation");
-        assert_eq!(value["state"], "stopped");
+        assert_eq!(value.label(), "stopped");
         assert_eq!(
             stops_b.load(Ordering::SeqCst),
             1,
@@ -3428,7 +3557,7 @@ mod tests {
             .join()
             .expect("stop thread")
             .expect("stop resolves on the lease release");
-        assert_eq!(value["state"], "stopped");
+        assert_eq!(value.label(), "stopped");
 
         halt.store(true, Ordering::SeqCst);
         server.join().expect("fixture server");
@@ -3557,7 +3686,7 @@ mod tests {
             .join()
             .expect("stop thread")
             .expect("stop resolves on the live generation");
-        assert_eq!(value["state"], "stopped");
+        assert_eq!(value.label(), "stopped");
 
         halt_b.store(true, Ordering::SeqCst);
         server_b.join().expect("fixture server");
@@ -4554,7 +4683,10 @@ mod tests {
         publish(&root, &fixture_document(port));
         let _lease = hold_lease(&root);
         assert!(
-            matches!(service_readiness(), transport::ConnectorHealth::PeerUpgrade),
+            matches!(
+                service_readiness().0,
+                transport::ConnectorHealth::PeerUpgrade
+            ),
             "readiness preserves the proven peer's upgrade verdict"
         );
 
@@ -5337,7 +5469,7 @@ mod tests {
         fs::write(root.join("service.lock"), b"").expect("lease file");
 
         let value = stop().expect("stop resolves on the free lease");
-        assert_eq!(value["state"], "stopped");
+        assert_eq!(value.label(), "stopped");
         assert!(
             !root.join("discovery.json").exists(),
             "the stale foreign document was reclaimed"
@@ -5435,7 +5567,7 @@ mod tests {
         let _successor = hold_lease_claiming(&root);
 
         let value = stop().expect("the confirmed handoff completes the pinned stop");
-        assert_eq!(value["state"], "stopped");
+        assert_eq!(value.label(), "stopped");
 
         halt.store(true, Ordering::SeqCst);
         server.join().expect("fixture server");
@@ -5489,7 +5621,7 @@ mod tests {
         let _successor = hold_lease_claiming(&root);
 
         let value = stop().expect("the successor's claim completes the drain");
-        assert_eq!(value["state"], "stopped");
+        assert_eq!(value.label(), "stopped");
         assert_eq!(
             stops.load(Ordering::SeqCst),
             1,
@@ -5642,7 +5774,7 @@ mod tests {
             .join()
             .expect("stop thread")
             .expect("the confirmed handoff completes the pinned stop");
-        assert_eq!(value["state"], "stopped");
+        assert_eq!(value.label(), "stopped");
         assert_eq!(
             stops.load(Ordering::SeqCst),
             1,
@@ -5678,7 +5810,7 @@ mod tests {
         let _successor = hold_lease_claiming(&root);
 
         let value = stop().expect("the claiming record ends the retry");
-        assert_eq!(value["state"], "stopped");
+        assert_eq!(value.label(), "stopped");
         assert_eq!(
             stops.load(Ordering::SeqCst),
             1,
@@ -5731,7 +5863,7 @@ mod tests {
         publish(&root, &fixture_document(port));
 
         let value = stop().expect("the recordless handoff completes the pinned stop");
-        assert_eq!(value["state"], "stopped");
+        assert_eq!(value.label(), "stopped");
         assert_eq!(
             accepts.load(Ordering::SeqCst),
             2,
@@ -5803,7 +5935,7 @@ mod tests {
             .join()
             .expect("stop thread")
             .expect("the released lease completes the stop");
-        assert_eq!(value["state"], "stopped");
+        assert_eq!(value.label(), "stopped");
 
         halt.store(true, Ordering::SeqCst);
         server.join().expect("fixture server");
@@ -5841,7 +5973,7 @@ mod tests {
         publish(&root, &fixture_document(port));
 
         let value = stop().expect("the mid-proof handoff completes the pinned stop");
-        assert_eq!(value["state"], "stopped");
+        assert_eq!(value.label(), "stopped");
         assert_eq!(
             accepts.load(Ordering::SeqCst),
             3,
@@ -5881,7 +6013,7 @@ mod tests {
         publish(&root, &fixture_document(port));
 
         let value = stop().expect("the recordless handoff completes the pinned stop");
-        assert_eq!(value["state"], "stopped");
+        assert_eq!(value.label(), "stopped");
         assert_eq!(
             accepts.load(Ordering::SeqCst),
             2,
@@ -5928,7 +6060,7 @@ mod tests {
         publish(&root, &fixture_document(port));
 
         let value = stop().expect("the recordless handoff completes the pinned stop");
-        assert_eq!(value["state"], "stopped");
+        assert_eq!(value.label(), "stopped");
         assert_eq!(
             accepts.load(Ordering::SeqCst),
             3,

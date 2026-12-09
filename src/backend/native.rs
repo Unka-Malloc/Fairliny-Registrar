@@ -11,6 +11,10 @@
 //!
 //! The reply must echo the same `protocol`, `id` and `workflowId` and carry
 //! `ok`; a successful call returns the reply's `result` verbatim.
+//! Alternatively `jsonrpc.stdio.v2` sends standard JSON-RPC 2.0 NDJSON.
+//! With an `invoke` template its params are `{"args": [rendered argv]}`;
+//! without one, params are the call envelope itself. The default response
+//! pointer is `/result`; a host can explicitly select e.g. `/result/json`.
 //!
 //! Environment fidelity is the hard rule: the child inherits this process's
 //! real environment, and `spec.env` applies explicit overrides on top. A
@@ -44,6 +48,7 @@ use std::time::{Duration, Instant};
 pub const REQUEST_PLACEHOLDER: &str = "{request}";
 
 const DEFAULT_WORKFLOW_ID: &str = "flr-service";
+const JSONRPC_STDIO: &str = "jsonrpc.stdio.v2";
 const DEFAULT_MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
 /// The grace a dropped session gives its child to notice stdin EOF and exit
@@ -64,21 +69,35 @@ enum SessionFailure {
 }
 
 /// How one native child speaks: the program and argv that start it, the frame
-/// protocol name, the workflow label every frame carries, and the argv
-/// template each tool call renders. `invoke` must hold at least one
-/// `{request}` element; that element is substituted with the serialized
-/// `{"name","arguments","caller"}` envelope.
-#[derive(Clone, Debug)]
+/// protocol name, the legacy workflow label, and the argv template each
+/// call renders. A template must contain a `{request}` element for the
+/// serialized `{"name","arguments","caller"}` envelope. JSON-RPC can
+/// instead use an empty template to receive the envelope directly.
+#[derive(Clone)]
 pub struct NativeSpec {
     pub program: String,
     pub args: Vec<String>,
     pub protocol: String,
     pub invoke: Vec<String>,
     pub workflow_id: String,
+    /// JSON-RPC method, default `execute`. Not applicable to legacy framing.
+    pub method: Option<String>,
+    /// JSON pointer rooted at `/result`, for the JSON-RPC protocol only.
+    pub result_pointer: Option<String>,
     /// Explicit environment overrides layered on the inherited environment —
     /// never a replacement for it.
     pub env: BTreeMap<String, String>,
     pub max_frame_bytes: usize,
+}
+
+impl std::fmt::Debug for NativeSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Executable argv, templates and environment overrides can contain
+        // credentials. Never expose their contents in a debug projection.
+        f.debug_struct("NativeSpec")
+            .field("max_frame_bytes", &self.max_frame_bytes)
+            .finish_non_exhaustive()
+    }
 }
 
 impl NativeSpec {
@@ -94,6 +113,8 @@ impl NativeSpec {
             protocol: protocol.into(),
             invoke,
             workflow_id: DEFAULT_WORKFLOW_ID.to_owned(),
+            method: None,
+            result_pointer: None,
             env: BTreeMap::new(),
             max_frame_bytes: DEFAULT_MAX_FRAME_BYTES,
         };
@@ -106,11 +127,32 @@ impl NativeSpec {
             !self.program.is_empty()
                 && !self.protocol.is_empty()
                 && !self.workflow_id.is_empty()
-                && !self.invoke.is_empty()
-                && self.invoke.iter().any(|arg| arg == REQUEST_PLACEHOLDER)
-                && self.max_frame_bytes > 0,
+                && (self.invoke.iter().any(|arg| arg == REQUEST_PLACEHOLDER)
+                    || self.protocol == JSONRPC_STDIO && self.invoke.is_empty())
+                && self.max_frame_bytes > 0
+                && self.max_frame_bytes < usize::MAX,
             "flr_native_spec_invalid"
         );
+        if self.protocol == JSONRPC_STDIO {
+            ensure!(
+                self.method
+                    .as_deref()
+                    .is_none_or(|name| !name.trim().is_empty())
+                    && self
+                        .result_pointer
+                        .as_deref()
+                        .is_none_or(|p| (p == "/result" || p.starts_with("/result/"))
+                            && p.split('~')
+                                .skip(1)
+                                .all(|rest| rest.starts_with(['0', '1']))),
+                "flr_native_spec_invalid"
+            );
+        } else {
+            ensure!(
+                self.method.is_none() && self.result_pointer.is_none(),
+                "flr_native_spec_invalid"
+            );
+        }
         Ok(())
     }
 }
@@ -160,22 +202,35 @@ impl ChildSession {
     fn execute(
         &mut self,
         spec: &NativeSpec,
-        args: Vec<String>,
+        envelope: Value,
     ) -> std::result::Result<Value, SessionFailure> {
         self.sequence += 1;
         let id = self.sequence.to_string();
         let input = self.input.as_mut().ok_or(SessionFailure::Unsent)?;
-        serde_json::to_writer(
-            &mut *input,
-            &json!({
+        let jsonrpc = spec.protocol == JSONRPC_STDIO;
+        let request = if jsonrpc {
+            let params = if spec.invoke.is_empty() {
+                envelope
+            } else {
+                json!({"args":render_invoke(&spec.invoke, &envelope)})
+            };
+            json!({"jsonrpc":"2.0","id":id,"method":spec.method.as_deref().unwrap_or("execute"),"params":params})
+        } else {
+            json!({
                 "protocol": spec.protocol,
                 "id": id,
                 "workflowId": spec.workflow_id,
                 "method": "execute",
-                "args": args,
-            }),
-        )
-        .map_err(|_| SessionFailure::Unsent)?;
+                "args": render_invoke(&spec.invoke, &envelope),
+            })
+        };
+        let bytes = serde_json::to_vec(&request).map_err(|_| SessionFailure::Unsent)?;
+        if bytes.len() >= spec.max_frame_bytes {
+            return Err(SessionFailure::Unsent);
+        }
+        input
+            .write_all(&bytes)
+            .map_err(|_| SessionFailure::Unsent)?;
         input.write_all(b"\n").map_err(|_| SessionFailure::Unsent)?;
         // The newline completes the request line inside the pipe: from here
         // the child may have read and run the call, so every later failure —
@@ -184,24 +239,50 @@ impl ChildSession {
         // No task deadline. EOF is a transport failure, never an implicit
         // cancel — a viable call runs to completion.
         let mut bytes = Vec::new();
-        let count = (&mut self.output)
-            .take(spec.max_frame_bytes as u64 + 1)
-            .read_until(b'\n', &mut bytes)
-            .map_err(|_| SessionFailure::Sent)?;
-        if count == 0 || bytes.last() != Some(&b'\n') || bytes.len() > spec.max_frame_bytes {
-            return Err(SessionFailure::Sent);
+        loop {
+            bytes.clear();
+            let count = (&mut self.output)
+                .take(spec.max_frame_bytes as u64 + 1)
+                .read_until(b'\n', &mut bytes)
+                .map_err(|_| SessionFailure::Sent)?;
+            if count == 0 || bytes.last() != Some(&b'\n') || bytes.len() > spec.max_frame_bytes {
+                return Err(SessionFailure::Sent);
+            }
+            let frame: Value = serde_json::from_slice(&bytes).map_err(|_| SessionFailure::Sent)?;
+            if jsonrpc {
+                if frame["jsonrpc"] != "2.0" || frame.get("error").is_some() {
+                    return Err(SessionFailure::Sent);
+                }
+                // A progress notification is not a reply. Only the response
+                // correlated with this request can settle it or free the session.
+                if frame.get("id").is_none()
+                    && frame["method"].is_string()
+                    && frame.get("result").is_none()
+                    && frame
+                        .get("params")
+                        .is_none_or(|v| v.is_object() || v.is_array())
+                {
+                    continue;
+                }
+                if frame["id"] != id || frame.get("method").is_some() {
+                    return Err(SessionFailure::Sent);
+                }
+                return frame
+                    .pointer(spec.result_pointer.as_deref().unwrap_or("/result"))
+                    .cloned()
+                    .ok_or(SessionFailure::Sent);
+            }
+            if frame["protocol"] != spec.protocol
+                || frame["id"] != id
+                || frame["workflowId"] != spec.workflow_id
+            {
+                return Err(SessionFailure::Sent);
+            }
+            if frame["ok"] != true {
+                return Err(SessionFailure::Sent);
+            }
+            return frame.get("result").cloned().ok_or(SessionFailure::Sent);
         }
-        let frame: Value = serde_json::from_slice(&bytes).map_err(|_| SessionFailure::Sent)?;
-        if frame["protocol"] != spec.protocol
-            || frame["id"] != id
-            || frame["workflowId"] != spec.workflow_id
-        {
-            return Err(SessionFailure::Sent);
-        }
-        if frame["ok"] != true {
-            return Err(SessionFailure::Sent);
-        }
-        frame.get("result").cloned().ok_or(SessionFailure::Sent)
     }
 }
 
@@ -257,7 +338,6 @@ impl NativeBackend {
 impl ToolHandler for NativeBackend {
     fn call(&self, request: &ToolRequest<'_>) -> std::result::Result<Value, McpApplicationError> {
         let envelope = call_envelope(request);
-        let args = render_invoke(&self.spec.invoke, &envelope);
         let pool = match request.channel {
             Channel::General => &self.sessions,
             Channel::Control => &self.control_sessions,
@@ -269,7 +349,7 @@ impl ToolHandler for NativeBackend {
             .map(Ok)
             .unwrap_or_else(|| ChildSession::start(&self.spec))
             .map_err(|_| McpApplicationError::retryable("native_backend_unavailable", "backend"))?;
-        let response = session.execute(&self.spec, args);
+        let response = session.execute(&self.spec, envelope);
         // A session that answered cleanly returns to its pool; a failed one is
         // dropped — never reuse a stream whose framing may have desynchronized.
         if response.is_ok() {
@@ -456,5 +536,22 @@ mod tests {
         assert!(spec.is_ok());
         let spec = NativeSpec::new("", vec![], "flr.stdio.v1", vec!["{request}".into()]);
         assert!(spec.is_err());
+    }
+
+    #[test]
+    fn jsonrpc_options_are_protocol_specific_and_do_not_disclose_configuration() {
+        let mut spec = NativeSpec::new("example", vec![], JSONRPC_STDIO, vec![]).unwrap();
+        spec.env.insert("OVERRIDE".into(), "private-marker".into());
+        assert!(!format!("{spec:?}").contains("private-marker"));
+        for pointer in ["/error/data", "", "/result/~bad"] {
+            spec.result_pointer = Some(pointer.into());
+            assert!(spec.validate().is_err());
+        }
+        spec.result_pointer = Some("/result/json".into());
+        spec.method = Some("fixture.read".into());
+        assert!(spec.validate().is_ok());
+        spec.protocol = "legacy.v1".into();
+        spec.invoke = vec![REQUEST_PLACEHOLDER.into()];
+        assert!(spec.validate().is_err());
     }
 }

@@ -71,7 +71,7 @@ enum CallerRejection {
 }
 
 impl CallerRejection {
-    fn describe(&self, supported: &[String]) -> String {
+    fn describe(&self, supported: &[String], caller_env: &str) -> String {
         let suffix = if supported.is_empty() {
             String::new()
         } else {
@@ -80,10 +80,10 @@ impl CallerRejection {
         match self {
             Self::Undeclared => format!(
                 "caller provider is not declared; pass --caller <provider> or set \
-                 {CALLER_ENV}{suffix}"
+                 {caller_env}{suffix}"
             ),
             Self::Conflicting => {
-                format!("--caller and {CALLER_ENV} disagree; declare exactly one caller provider")
+                format!("--caller and {caller_env} disagree; declare exactly one caller provider")
             }
             Self::Unexpected => {
                 "unexpected arguments; the accepted form is --caller <provider> [--home <dir>]"
@@ -96,28 +96,58 @@ impl CallerRejection {
     }
 }
 
-fn report(reason: impl std::fmt::Display) {
-    eprintln!("{DIAGNOSTIC_PREFIX}: {reason}");
+/// The process-facing connector contract. Discovery supplies the actual
+/// credentials and tool/context policies; options never contain those secrets.
+pub struct ConnectorOptions<'a> {
+    pub diagnostic_prefix: &'a str,
+    pub caller_env_var: &'a str,
+    pub definition: McpServerDefinition,
+}
+
+impl Default for ConnectorOptions<'_> {
+    fn default() -> Self {
+        Self {
+            diagnostic_prefix: DIAGNOSTIC_PREFIX,
+            caller_env_var: CALLER_ENV,
+            definition: connector_definition(),
+        }
+    }
 }
 
 pub fn main(args: &[String]) -> ExitCode {
-    match run(args) {
+    run_with_options(args, &ConnectorOptions::default())
+}
+
+/// Bridge stdin/stdout to the authenticated service. `args` excludes argv[0].
+pub fn run_with_options<I>(args: I, options: &ConnectorOptions<'_>) -> ExitCode
+where
+    I: IntoIterator,
+    I::Item: AsRef<str>,
+{
+    let args: Vec<_> = args.into_iter().map(|s| s.as_ref().to_owned()).collect();
+    match run(&args, options) {
         Ok(()) => ExitCode::SUCCESS,
         Err(()) => ExitCode::FAILURE,
     }
 }
 
-fn run(args: &[String]) -> Result<(), ()> {
+fn run(args: &[String], options: &ConnectorOptions<'_>) -> Result<(), ()> {
+    let report = |reason: &str| eprintln!("{}: {reason}", options.diagnostic_prefix);
+    let caller_env = options.caller_env_var;
+    if caller_env.is_empty() || caller_env.contains(['=', '\0']) {
+        report("invalid caller environment variable");
+        return Err(());
+    }
     let (caller_args, home) = split_home(args).map_err(|rejection| {
-        report(rejection.describe(&published_callers()));
+        report(&rejection.describe(&published_callers(), caller_env));
     })?;
     if let Some(home) = home {
         crate::private_state::set_state_root_override(home);
     }
-    let provider = match caller_provider(caller_args, env::var(CALLER_ENV).ok()) {
+    let provider = match caller_provider(caller_args, env::var(caller_env).ok()) {
         Ok(provider) => provider,
         Err(rejection) => {
-            report(rejection.describe(&published_callers()));
+            report(&rejection.describe(&published_callers(), caller_env));
             return Err(());
         }
     };
@@ -129,7 +159,7 @@ fn run(args: &[String]) -> Result<(), ()> {
             // Membership is the published capability set, not a list compiled
             // into this binary. A provider without a seat is refused before
             // any frame reaches the loopback service.
-            report(CallerRejection::NotAdmitted { provider }.describe(&supported));
+            report(&CallerRejection::NotAdmitted { provider }.describe(&supported, caller_env));
             return Err(());
         }
         Err(error) => {
@@ -142,11 +172,11 @@ fn run(args: &[String]) -> Result<(), ()> {
     let stdin = io::stdin();
     let mut reader = stdin.lock();
     let writer = Arc::new(Mutex::new(io::stdout()));
-    let definition = connector_definition();
+    let definition = &options.definition;
     let session = Arc::new(Mutex::new(ConnectorSession {
         id: None,
         initialize: None,
-        protocol_revision: PROTOCOL_REVISION.to_owned(),
+        protocol_revision: definition.protocol_revision.to_owned(),
     }));
     let mut workers = Vec::<thread::JoinHandle<Result<(), ()>>>::new();
     let result = (|| -> Result<(), ()> {
@@ -160,14 +190,15 @@ fn run(args: &[String]) -> Result<(), ()> {
                 }
             }
             workers = retained;
-            let message = match read_stdio_frame(&mut reader, MAX_MCP_FRAME_BYTES) {
+            let message = match read_stdio_frame(&mut reader, definition.max_message_bytes) {
                 McpStdioFrame::Eof => break,
                 McpStdioFrame::Invalid(response) => {
                     writer
                         .lock()
                         .map_err(|_| ())?
                         .write_all(
-                            &encode_stdio_line(&response, MAX_MCP_FRAME_BYTES).map_err(|_| ())?,
+                            &encode_stdio_line(&response, definition.max_message_bytes)
+                                .map_err(|_| ())?,
                         )
                         .map_err(|_| ())?;
                     writer.lock().map_err(|_| ())?.flush().map_err(|_| ())?;
@@ -182,7 +213,13 @@ fn run(args: &[String]) -> Result<(), ()> {
             let current = match cache.get() {
                 Ok(current) => current,
                 Err(_) => {
-                    module_unavailable(&message, &writer, &discovery, false)?;
+                    module_unavailable(
+                        &message,
+                        &writer,
+                        &discovery,
+                        false,
+                        definition.max_message_bytes,
+                    )?;
                     continue;
                 }
             };
@@ -215,10 +252,16 @@ fn run(args: &[String]) -> Result<(), ()> {
             let live_id = match live_id {
                 Some(id) => Some(id),
                 None if has_initialize && initialize_protocol_revision(&message).is_none() => {
-                    match heal_session(&session, None, &discovery, &definition, &cache) {
+                    match heal_session(&session, None, &discovery, definition, &cache) {
                         Some(id) => Some(id),
                         None => {
-                            module_unavailable(&message, &writer, &discovery, false)?;
+                            module_unavailable(
+                                &message,
+                                &writer,
+                                &discovery,
+                                false,
+                                definition.max_message_bytes,
+                            )?;
                             continue;
                         }
                     }
@@ -233,7 +276,7 @@ fn run(args: &[String]) -> Result<(), ()> {
                 // reserved capacity: a cancellation is always admitted.
                 let control = control_frame(&message, &discovery);
                 let Some(permit) = in_flight.acquire(control) else {
-                    overloaded(&message, &writer)?;
+                    overloaded(&message, &writer, definition.max_message_bytes)?;
                     continue;
                 };
                 let discovery = discovery.clone();
@@ -261,7 +304,7 @@ fn run(args: &[String]) -> Result<(), ()> {
                 let returned_session = forward(
                     &ForwardEnv {
                         discovery: &discovery,
-                        definition: &definition,
+                        definition,
                         writer: &writer,
                         session: &session,
                         cache: &cache,
@@ -584,6 +627,15 @@ fn forward<W: Write>(
     let writer = env.writer;
     let session = env.session;
     let cache = env.cache;
+    let unavailable = |uncertain| {
+        module_unavailable(
+            &message,
+            writer,
+            discovery,
+            uncertain,
+            definition.max_message_bytes,
+        )
+    };
     let body = encode_http_body(&message, definition.max_message_bytes).map_err(|_| ())?;
     let mut attempt_session = session_id.map(str::to_owned);
     // A reaped session buys this frame exactly one retry on the healed
@@ -612,7 +664,7 @@ fn forward<W: Write>(
                     error,
                     ConnectorExchangeError::StalePeer | ConnectorExchangeError::PeerUpgrade
                 );
-                module_unavailable(&message, writer, discovery, uncertain)?;
+                unavailable(uncertain)?;
                 return Ok(attempt_session);
             }
         };
@@ -636,7 +688,7 @@ fn forward<W: Write>(
                     cache,
                 );
                 if effect_call(&message, discovery) {
-                    module_unavailable(&message, writer, discovery, false)?;
+                    unavailable(false)?;
                     return Ok(healed);
                 }
                 match healed {
@@ -646,7 +698,7 @@ fn forward<W: Write>(
                         continue;
                     }
                     _ => {
-                        module_unavailable(&message, writer, discovery, false)?;
+                        unavailable(false)?;
                         return Ok(healed);
                     }
                 }
@@ -664,7 +716,7 @@ fn forward<W: Write>(
                     cache,
                 );
                 if effect_call(&message, discovery) {
-                    module_unavailable(&message, writer, discovery, true)?;
+                    unavailable(true)?;
                     return Ok(healed);
                 }
                 match healed {
@@ -674,14 +726,14 @@ fn forward<W: Write>(
                         continue;
                     }
                     _ => {
-                        module_unavailable(&message, writer, discovery, false)?;
+                        unavailable(false)?;
                         return Ok(healed);
                     }
                 }
             }
         }
         if attempt_session.is_some() && returned_session.as_deref() != attempt_session.as_deref() {
-            module_unavailable(&message, writer, discovery, false)?;
+            unavailable(false)?;
             return Ok(attempt_session);
         }
         match status {
@@ -690,7 +742,7 @@ fn forward<W: Write>(
                     match crate::decode_http_body(&response, definition.max_message_bytes) {
                         Ok(response) => response,
                         Err(_) => {
-                            module_unavailable(&message, writer, discovery, true)?;
+                            unavailable(true)?;
                             return Ok(returned_session);
                         }
                     };
@@ -709,13 +761,16 @@ fn forward<W: Write>(
                 }
                 let mut writer = writer.lock().map_err(|_| ())?;
                 writer
-                    .write_all(&encode_stdio_line(&response, MAX_MCP_FRAME_BYTES).map_err(|_| ())?)
+                    .write_all(
+                        &encode_stdio_line(&response, definition.max_message_bytes)
+                            .map_err(|_| ())?,
+                    )
                     .map_err(|_| ())?;
                 writer.flush().map_err(|_| ())?;
             }
             202 if response.is_empty() => {}
             _ => {
-                module_unavailable(&message, writer, discovery, false)?;
+                unavailable(false)?;
                 return Ok(attempt_session);
             }
         }
@@ -726,7 +781,11 @@ fn forward<W: Write>(
 /// The bounded-admission refusal: the connector is saturated, the request
 /// provably never left, so the same request id gets an explicit retryable
 /// error and the reader keeps consuming frames.
-fn overloaded<W: Write>(message: &McpMessage, writer: &Mutex<W>) -> Result<(), ()> {
+fn overloaded<W: Write>(
+    message: &McpMessage,
+    writer: &Mutex<W>,
+    max_bytes: usize,
+) -> Result<(), ()> {
     let McpMessage::Request { id, .. } = message else {
         return Ok(());
     };
@@ -744,7 +803,7 @@ fn overloaded<W: Write>(message: &McpMessage, writer: &Mutex<W>) -> Result<(), (
     .map_err(|_| ())?;
     let mut writer = writer.lock().map_err(|_| ())?;
     writer
-        .write_all(&encode_stdio_line(&response, MAX_MCP_FRAME_BYTES).map_err(|_| ())?)
+        .write_all(&encode_stdio_line(&response, max_bytes).map_err(|_| ())?)
         .map_err(|_| ())?;
     writer.flush().map_err(|_| ())
 }
@@ -758,6 +817,7 @@ fn module_unavailable<W: Write>(
     writer: &Mutex<W>,
     discovery: &crate::transport::ConnectorDiscovery,
     may_have_executed: bool,
+    max_bytes: usize,
 ) -> Result<(), ()> {
     let McpMessage::Request { id, .. } = message else {
         return Ok(());
@@ -774,7 +834,7 @@ fn module_unavailable<W: Write>(
     .map_err(|_| ())?;
     let mut writer = writer.lock().map_err(|_| ())?;
     writer
-        .write_all(&encode_stdio_line(&response, MAX_MCP_FRAME_BYTES).map_err(|_| ())?)
+        .write_all(&encode_stdio_line(&response, max_bytes).map_err(|_| ())?)
         .map_err(|_| ())?;
     writer.flush().map_err(|_| ())
 }
@@ -905,7 +965,7 @@ mod tests {
         );
 
         let supported = vec!["codex".to_owned(), "cursor".to_owned()];
-        let undeclared = CallerRejection::Undeclared.describe(&supported);
+        let undeclared = CallerRejection::Undeclared.describe(&supported, CALLER_ENV);
         assert!(undeclared.contains("is not declared"), "{undeclared}");
         assert!(undeclared.contains("FLR_CALLER"), "{undeclared}");
         assert!(
@@ -916,7 +976,7 @@ mod tests {
         let unsupported = CallerRejection::NotAdmitted {
             provider: "grok".to_owned(),
         }
-        .describe(&supported);
+        .describe(&supported, CALLER_ENV);
         assert!(
             unsupported.contains("'grok' is not an admitted caller"),
             "{unsupported}"
@@ -926,7 +986,7 @@ mod tests {
         let unknown = CallerRejection::NotAdmitted {
             provider: "claude".to_owned(),
         }
-        .describe(&supported);
+        .describe(&supported, CALLER_ENV);
         assert!(
             unknown.contains("'claude' is not an admitted caller"),
             "{unknown}"
@@ -934,18 +994,18 @@ mod tests {
 
         // A refusal must stay useful when the service is not running and the
         // capability set is therefore unknown.
-        let bare = CallerRejection::Undeclared.describe(&[]);
+        let bare = CallerRejection::Undeclared.describe(&[], CALLER_ENV);
         assert!(bare.contains("is not declared"), "{bare}");
         assert!(!bare.contains("supported"), "{bare}");
 
         assert!(
             CallerRejection::Conflicting
-                .describe(&supported)
+                .describe(&supported, CALLER_ENV)
                 .contains("declare exactly one caller provider")
         );
         assert!(
             CallerRejection::Unexpected
-                .describe(&supported)
+                .describe(&supported, CALLER_ENV)
                 .contains("--caller <provider>")
         );
     }

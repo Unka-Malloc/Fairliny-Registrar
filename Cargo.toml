@@ -1,6 +1,6 @@
 [package]
 name = "fairliny-registrar"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.95.0"
 license = "AGPL-3.0-or-later"
@@ -17,9 +17,8 @@ path = "src/lib.rs"
 name = "flr"
 path = "src/bin/flr.rs"
 
-# Test/support fixture only: a loopback-free child backend that echoes the
-# framed request it receives. Integration proofs drive `flr` against it; it
-# performs no work of its own.
+# Test/support fixture: a stdio echo backend, or an isolated synthetic
+# embedding host when the process tests explicitly select --embedded.
 [[bin]]
 name = "flr-stub-backend"
 path = "src/bin/stub_backend.rs"

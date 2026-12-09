@@ -18,14 +18,69 @@ use std::{
 /// is installed.
 pub const STATE_ROOT_ENV: &str = "FLR_HOME";
 
-static STATE_ROOT_OVERRIDE: RwLock<Option<PathBuf>> = RwLock::new(None);
+const DEFAULT_DISCOVERY_FILENAME: &str = "discovery.json";
+
+/// Process-local deployment layout. Install once, before service, lifecycle
+/// or connector work, in each participating process. The root is dedicated
+/// to one deployment; a distinct filename does not provide a second slot.
+pub struct StateLayout {
+    pub root: PathBuf,
+    pub discovery_filename: &'static str,
+}
+
+static STATE_ROOT_OVERRIDE: RwLock<Option<StateLayout>> = RwLock::new(None);
+
+/// Choose a private root and optionally use a host-defined JSON basename.
+/// Only portable single-component names are admitted, never paths, device
+/// names or lease filenames.
+pub fn set_state_layout(layout: StateLayout) -> Result<()> {
+    let valid = layout
+        .discovery_filename
+        .strip_suffix(".json")
+        .is_some_and(|stem| {
+            let upper = stem.to_ascii_uppercase();
+            !stem.is_empty()
+                && stem.len() <= 100
+                && stem
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+                && !matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+                && !((upper.starts_with("COM") || upper.starts_with("LPT"))
+                    && upper.len() == 4
+                    && upper.as_bytes()[3].is_ascii_digit())
+        });
+    if !valid || layout.root.as_os_str().is_empty() {
+        return Err(anyhow!("mcp_state_layout_invalid"));
+    }
+    *STATE_ROOT_OVERRIDE
+        .write()
+        .map_err(|_| anyhow!("mcp_state_unavailable"))? = Some(layout);
+    Ok(())
+}
+
+pub(crate) fn discovery_filename() -> &'static str {
+    STATE_ROOT_OVERRIDE
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map_or(DEFAULT_DISCOVERY_FILENAME, |layout| {
+            layout.discovery_filename
+        })
+}
 
 /// Install the process-local state-root override. The serving entry installs
 /// it once before any path resolves; lifecycle forwards it to the child it
 /// spawns as `--home` so both processes resolve the same root.
 pub fn set_state_root_override(path: PathBuf) {
     if let Ok(mut guard) = STATE_ROOT_OVERRIDE.write() {
-        *guard = Some(path);
+        if let Some(layout) = guard.as_mut() {
+            layout.root = path;
+        } else {
+            *guard = Some(StateLayout {
+                root: path,
+                discovery_filename: DEFAULT_DISCOVERY_FILENAME,
+            });
+        }
     }
 }
 
@@ -34,7 +89,7 @@ pub fn state_root_override() -> Option<PathBuf> {
     STATE_ROOT_OVERRIDE
         .read()
         .ok()
-        .and_then(|guard| guard.clone())
+        .and_then(|guard| guard.as_ref().map(|layout| layout.root.clone()))
 }
 
 /// Serializes tests that install the process-global state-root override —
@@ -302,6 +357,29 @@ mod tests {
     use super::*;
     use std::env;
     use std::os::unix::fs::{PermissionsExt, symlink};
+
+    #[test]
+    fn discovery_names_cannot_escape_or_alias_a_lease_or_device() {
+        for name in [
+            "../x.json",
+            "x/y.json",
+            "C:\\x.json",
+            "service.lock",
+            "holder.lock",
+            ".json",
+            "NUL.json",
+            "com1.json",
+            "LPT9.json",
+        ] {
+            assert!(
+                set_state_layout(StateLayout {
+                    root: PathBuf::from("unused"),
+                    discovery_filename: name
+                })
+                .is_err()
+            );
+        }
+    }
 
     #[test]
     fn reader_resolves_a_symlinked_state_root_like_the_writer() {

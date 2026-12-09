@@ -1,0 +1,63 @@
+name: Publish
+
+# Only the default-branch workflow receives the trusted publishing identity.
+on:
+  workflow_run:
+    workflows: [Verify]
+    types: [completed]
+
+permissions: {}
+
+concurrency:
+  group: publish-${{ github.event.workflow_run.head_branch }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      startsWith(github.event.workflow_run.head_branch, 'fairliny-registrar-v')
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Prepare an isolated publishing toolchain
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.95.0 --profile minimal
+          mkdir -p "$RUNNER_TEMP/cargo-home" "$RUNNER_TEMP/publish"
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Bind the verified tag to reviewed source
+        working-directory: ${{ runner.temp }}/publish
+        env:
+          TAG: ${{ github.event.workflow_run.head_branch }}
+          SHA: ${{ github.event.workflow_run.head_sha }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          RUSTUP_TOOLCHAIN: 1.95.0
+          CARGO_HOME: ${{ runner.temp }}/cargo-home
+        run: |
+          set -euo pipefail
+          repo="$GITHUB_WORKSPACE"
+          case "$TAG" in *[!A-Za-z0-9._+-]*) exit 1 ;; esac
+          git -C "$repo" fetch --no-tags origin "+refs/tags/$TAG:refs/tags/$TAG" "+refs/heads/$DEFAULT_BRANCH:refs/remotes/origin/$DEFAULT_BRANCH"
+          test "$(git -C "$repo" rev-parse "refs/tags/$TAG^{commit}")" = "$SHA"
+          git -C "$repo" merge-base --is-ancestor "$SHA" "refs/remotes/origin/$DEFAULT_BRANCH"
+          version=$(cargo metadata --locked --no-deps --format-version 1 --manifest-path "$repo/Cargo.toml" | jq -er '.packages[] | select(.name == "fairliny-registrar") | .version')
+          test "$TAG" = "fairliny-registrar-v$version"
+      - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+        id: auth
+      - name: Publish without executing crate code
+        working-directory: ${{ runner.temp }}/publish
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+          CARGO_HOME: ${{ runner.temp }}/cargo-home
+          RUSTUP_TOOLCHAIN: 1.95.0
+        run: cargo publish --registry crates-io --locked --no-verify --manifest-path "$GITHUB_WORKSPACE/Cargo.toml" -p fairliny-registrar

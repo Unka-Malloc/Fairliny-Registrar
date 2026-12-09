@@ -6,16 +6,18 @@
 //! workers and control calls are all bounded.
 
 use crate::private_state;
-use crate::registry::{CallerContext, ContextField, valid_caller_id, valid_tool_name};
-use crate::{
-    Dispatcher, McpMessage, McpRequestId, McpServerDefinition, McpServerEngine, McpSessionState,
-    decode_http_body, encode_http_body,
+use crate::registry::{
+    CallerContext, ContextField, closed_input_schema, valid_caller_id, valid_tool_name,
 };
-use anyhow::{Result, anyhow};
+use crate::{
+    Dispatcher, McpApplication, McpMessage, McpRequestId, McpServerDefinition, McpServerEngine,
+    McpSessionState, decode_http_body, encode_http_body,
+};
+use anyhow::{Result, anyhow, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
@@ -93,6 +95,68 @@ impl PartialEq for ConnectorDiscovery {
     }
 }
 
+impl ConnectorDiscovery {
+    pub fn endpoint(&self) -> &str {
+        &self.endpoint
+    }
+    pub fn context_headers(&self) -> &[ContextField] {
+        &self.context_headers
+    }
+    pub fn effect_tools(&self) -> &[String] {
+        &self.effect_tools
+    }
+    pub fn control_tools(&self) -> &[String] {
+        &self.control_tools
+    }
+}
+
+/// One host-owned application and its explicit transport policy. A custom
+/// application receives the authenticated `CallerContext`, directly or via
+/// its own context type's `From<CallerContext>` implementation. It remains
+/// responsible for any finer-grained, per-tool authorization.
+pub struct EmbeddedServiceSpec<A> {
+    pub application: A,
+    pub definition: McpServerDefinition,
+    pub callers: Vec<String>,
+    pub context_headers: Vec<ContextField>,
+    pub effect_tools: Vec<String>,
+    pub control_tools: Vec<String>,
+    control_limit: usize,
+}
+
+impl<A> EmbeddedServiceSpec<A> {
+    pub fn new(application: A, definition: McpServerDefinition, callers: Vec<String>) -> Self {
+        Self {
+            application,
+            definition,
+            callers,
+            context_headers: vec![],
+            effect_tools: vec![],
+            control_tools: vec![],
+            control_limit: 1,
+        }
+    }
+}
+
+impl EmbeddedServiceSpec<Dispatcher> {
+    /// Preserve all registration-derived admission, effect and lane metadata.
+    pub fn from_dispatcher(
+        application: Dispatcher,
+        definition: McpServerDefinition,
+        context_headers: Vec<ContextField>,
+    ) -> Self {
+        Self {
+            callers: application.caller_providers(),
+            effect_tools: application.effect_tools(),
+            control_tools: application.control_tools(),
+            control_limit: application.control_limit(),
+            application,
+            definition,
+            context_headers,
+        }
+    }
+}
+
 /// The supervised loopback service: owns the listener thread, the published
 /// discovery document and the stop flag. Dropping it stops the listener,
 /// drains in-flight connections and removes only the discovery generation it
@@ -120,7 +184,20 @@ impl HttpService {
         definition: McpServerDefinition,
         context_fields: Vec<ContextField>,
     ) -> Result<Self> {
-        Self::start_declared(application, definition, context_fields, |_, _| Ok(()))
+        Self::start_embedded(EmbeddedServiceSpec::from_dispatcher(
+            application,
+            definition,
+            context_fields,
+        ))
+    }
+
+    /// Start the authenticated listener without launching a separate process.
+    pub fn start_embedded<A>(spec: EmbeddedServiceSpec<A>) -> Result<Self>
+    where
+        A: McpApplication + 'static,
+        A::CallerContext: From<CallerContext>,
+    {
+        Self::start_declared(spec, |_, _| Ok(()))
     }
 
     /// `start` with the caller's holder declaration completed inside the
@@ -128,12 +205,61 @@ impl HttpService {
     /// before discovery is written or the listener answers, so a
     /// declaration that fails is a startup failure — never a service
     /// that already published and answered and then tore itself down.
-    pub(crate) fn start_declared(
-        application: Dispatcher,
-        definition: McpServerDefinition,
-        context_fields: Vec<ContextField>,
+    pub(crate) fn start_declared<A>(
+        spec: EmbeddedServiceSpec<A>,
         declare: impl FnOnce(&str, &str) -> Result<()>,
-    ) -> Result<Self> {
+    ) -> Result<Self>
+    where
+        A: McpApplication + 'static,
+        A::CallerContext: From<CallerContext>,
+    {
+        let EmbeddedServiceSpec {
+            application,
+            definition,
+            callers,
+            context_headers: context_fields,
+            effect_tools,
+            control_tools,
+            control_limit,
+        } = spec;
+        let probe_definition = definition.clone();
+        let engine = McpServerEngine::new(definition, application)?;
+        let mut names = BTreeSet::new();
+        let mut probe_catalog = Vec::new();
+        for entry in engine.catalog() {
+            let name = entry["name"]
+                .as_str()
+                .filter(|s| valid_tool_name(s))
+                .ok_or_else(|| anyhow!("flr_tool_spec_invalid"))?;
+            ensure!(
+                closed_input_schema(&entry["inputSchema"]),
+                "flr_tool_spec_invalid"
+            );
+            ensure!(names.insert(name), "flr_tool_name_collision");
+            probe_catalog.push(name.to_owned());
+        }
+        for tools in [&effect_tools, &control_tools] {
+            let mut unique = BTreeSet::new();
+            ensure!(
+                tools.len() <= MAX_PUBLISHED_TOOLS
+                    && tools
+                        .iter()
+                        .all(|tool| names.contains(tool.as_str()) && unique.insert(tool)),
+                "flr_tool_policy_invalid"
+            );
+        }
+        let mut admitted = BTreeSet::new();
+        ensure!(
+            !callers.is_empty()
+                && callers
+                    .iter()
+                    .all(|id| valid_caller_id(id) && admitted.insert(id)),
+            "flr_caller_policy_invalid"
+        );
+        ensure!(
+            valid_context_fields(&context_fields),
+            "flr_context_field_invalid"
+        );
         // The listener blocks in accept: an idle service spends nothing on
         // wakeups. Stopping injects one wake connection, and the drain is
         // signalled by the last connection permit dropping.
@@ -142,15 +268,9 @@ impl HttpService {
         if !address.ip().is_loopback() {
             return Err(anyhow!("flr_loopback_required"));
         }
-        for field in &context_fields {
-            field.validate()?;
-        }
         // Complete every fallible in-process construction before publishing
         // discovery. After publication, the only fallible step is thread
         // creation, whose error path performs generation-bound cleanup.
-        let probe_definition = definition.clone();
-        let probe_catalog = application.catalog_names();
-        let engine = McpServerEngine::new(definition, application.clone())?;
         let generation = uuid::Uuid::new_v4().simple().to_string();
         let endpoint = format!("http://{address}/mcp");
         // The token map is the capability set made concrete: exactly the
@@ -169,8 +289,7 @@ impl HttpService {
             uuid::Uuid::new_v4().simple(),
             uuid::Uuid::new_v4().simple()
         );
-        let tokens = application
-            .caller_providers()
+        let tokens = callers
             .into_iter()
             .map(|provider| {
                 (
@@ -197,8 +316,8 @@ impl HttpService {
                 tokens: tokens.clone(),
                 control_token: control_token.clone(),
                 context_headers: context_fields.clone(),
-                effect_tools: application.effect_tools(),
-                control_tools: application.control_tools(),
+                effect_tools,
+                control_tools: control_tools.clone(),
                 peer_key: peer_key.clone(),
             },
         )?;
@@ -218,7 +337,8 @@ impl HttpService {
         let signals = Arc::new(ServiceSignals::default());
         let session_idle_ttl = Arc::new(AtomicU64::new(SESSION_IDLE_TTL.as_millis() as u64));
         let service = Arc::new(ServiceState {
-            application,
+            control_tools: control_tools.into_iter().collect(),
+            control_limit,
             engine,
             tokens,
             control_token,
@@ -258,8 +378,7 @@ impl HttpService {
 
     /// The endpoint this generation published — what the service lease
     /// record binds the holder to.
-    #[cfg(test)]
-    pub(crate) fn endpoint(&self) -> &str {
+    pub fn endpoint(&self) -> &str {
         &self.probe_identity.endpoint
     }
 
@@ -419,9 +538,10 @@ impl Drop for HttpService {
     }
 }
 
-struct ServiceState {
-    application: Dispatcher,
-    engine: McpServerEngine<Dispatcher>,
+struct ServiceState<A> {
+    control_tools: BTreeSet<String>,
+    control_limit: usize,
+    engine: McpServerEngine<A>,
     control_token: String,
     /// The per-generation key the `/control/peer` challenge answers with.
     peer_key: String,
@@ -585,7 +705,7 @@ struct ServerSession {
     in_flight: usize,
 }
 
-impl ServiceState {
+impl<A> ServiceState<A> {
     fn session_idle_ttl(&self) -> Duration {
         Duration::from_millis(self.session_idle_ttl.load(Ordering::Acquire))
     }
@@ -640,7 +760,11 @@ fn merge_session_caller_binding(
     merged
 }
 
-fn serve(listener: TcpListener, service: Arc<ServiceState>) {
+fn serve<A>(listener: TcpListener, service: Arc<ServiceState<A>>)
+where
+    A: McpApplication + 'static,
+    A::CallerContext: From<CallerContext>,
+{
     loop {
         if service.signals.stop_requested() {
             break;
@@ -713,11 +837,14 @@ struct HttpRequest {
     body: Vec<u8>,
 }
 
-fn handle_connection(
+fn handle_connection<A: McpApplication>(
     mut stream: TcpStream,
-    service: &ServiceState,
+    service: &ServiceState<A>,
     permit: ConnectionPermit<'_>,
-) -> Result<()> {
+) -> Result<()>
+where
+    A::CallerContext: From<CallerContext>,
+{
     stream.set_read_timeout(Some(Duration::from_secs(3)))?;
     stream.set_write_timeout(Some(Duration::from_secs(3)))?;
     // The served definition is the single frame-bound source: what the
@@ -787,13 +914,16 @@ fn handle_connection(
 /// the MCP exchange itself. The connection always closes after this one
 /// answer — the only request that may hold its socket is the peer proof
 /// the caller handles.
-fn dispatch_authenticated(
+fn dispatch_authenticated<A: McpApplication>(
     stream: &mut TcpStream,
     request: HttpRequest,
-    service: &ServiceState,
+    service: &ServiceState<A>,
     permit: ConnectionPermit<'_>,
     max_frame_bytes: usize,
-) -> Result<()> {
+) -> Result<()>
+where
+    A::CallerContext: From<CallerContext>,
+{
     let Some(token) = request
         .headers
         .get("authorization")
@@ -975,12 +1105,9 @@ fn dispatch_authenticated(
             if params
                 .get("name")
                 .and_then(Value::as_str)
-                .is_some_and(|name| service.application.is_control_tool(name)));
+                .is_some_and(|name| service.control_tools.contains(name)));
         let (counter, limit) = if control {
-            (
-                &service.active_control_calls,
-                service.application.control_limit(),
-            )
+            (&service.active_control_calls, service.control_limit)
         } else {
             (&service.active_tool_calls, MAX_TOOL_WORKERS)
         };
@@ -996,7 +1123,7 @@ fn dispatch_authenticated(
         attributes: binding,
         authenticated: true,
     };
-    match service.engine.handle(&session, &caller, message) {
+    match service.engine.handle(&session, &caller.into(), message) {
         Some(response) => {
             let body = encode_http_body(&response, max_frame_bytes)?;
             // A session minted for this handshake lives only while
@@ -1866,15 +1993,15 @@ pub(crate) fn bound_control_stop(
 fn discovery_path() -> Result<PathBuf> {
     let root = private_state::state_root()?;
     private_state::ensure_private_dir(&root)?;
-    Ok(root.join("discovery.json"))
+    Ok(root.join(private_state::discovery_filename()))
 }
 
 /// Reader path for discovery. Resolves lexically and never creates the state
 /// root, so reading is side-effect free even when nothing has been published
 /// yet. A refused connector must be able to report why without leaving the
 /// directories it was refused before creating.
-pub(crate) fn discovery_path_read_only() -> Result<PathBuf> {
-    Ok(private_state::state_root_read_only()?.join("discovery.json"))
+pub fn discovery_path_read_only() -> Result<PathBuf> {
+    Ok(private_state::state_root_read_only()?.join(private_state::discovery_filename()))
 }
 
 fn write_discovery(path: &Path, document: &DiscoveryDocument) -> Result<()> {
@@ -1893,7 +2020,8 @@ fn write_discovery(path: &Path, document: &DiscoveryDocument) -> Result<()> {
 pub(crate) fn read_discovery(path: &Path) -> Result<DiscoveryDocument> {
     let text = private_state::read_existing_private_text_bounded(path, 16 * 1024)?
         .ok_or_else(|| anyhow!("flr_discovery_unavailable"))?;
-    let document: DiscoveryDocument = serde_json::from_str(&text)?;
+    let document: DiscoveryDocument =
+        serde_json::from_str(&text).map_err(|_| anyhow!("flr_discovery_invalid"))?;
     if !valid_discovery_document(&document) {
         return Err(anyhow!("flr_discovery_invalid"));
     }
@@ -1925,6 +2053,18 @@ pub(crate) fn valid_serving_endpoint(endpoint: &str) -> bool {
         })
 }
 
+fn valid_context_fields(fields: &[ContextField]) -> bool {
+    let (mut attributes, mut headers, mut envs) =
+        (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+    fields.len() <= MAX_CONTEXT_FIELDS
+        && fields.iter().all(|field| {
+            field.validate().is_ok()
+                && attributes.insert(&field.attribute)
+                && headers.insert(&field.header)
+                && envs.insert(&field.env)
+        })
+}
+
 pub(crate) fn valid_discovery_document(document: &DiscoveryDocument) -> bool {
     document.schema_version == DISCOVERY_SCHEMA
         && valid_serving_endpoint(&document.endpoint)
@@ -1936,11 +2076,7 @@ pub(crate) fn valid_discovery_document(document: &DiscoveryDocument) -> bool {
             .tokens
             .iter()
             .all(|(provider, token)| valid_caller_id(provider) && lowercase_hex(token, 64))
-        && document.context_headers.len() <= MAX_CONTEXT_FIELDS
-        && document
-            .context_headers
-            .iter()
-            .all(|field| field.validate().is_ok())
+        && valid_context_fields(&document.context_headers)
         && document.effect_tools.len() <= MAX_PUBLISHED_TOOLS
         && document
             .effect_tools
@@ -2006,6 +2142,8 @@ impl std::fmt::Display for ConnectorDiscoveryError {
     }
 }
 
+impl std::error::Error for ConnectorDiscoveryError {}
+
 /// The callers the currently published service admits, in caller-id order.
 /// Diagnostics only: absent, stale, or unreadable discovery yields an empty
 /// list rather than an error, because it must never change an exit path.
@@ -2027,21 +2165,30 @@ pub fn load_connector_discovery(
     // A connector only ever reads discovery; the service owns creating it.
     let path = discovery_path_read_only().map_err(|_| ConnectorDiscoveryError::Unavailable)?;
     let document = read_discovery(&path).map_err(|_| ConnectorDiscoveryError::Unavailable)?;
-    // Membership is decided by the published capability set, not by a list of
-    // known names compiled into this binary.
-    let Some(token) = document.tokens.get(provider).cloned() else {
-        let mut supported = document.tokens.into_keys().collect::<Vec<_>>();
-        supported.sort();
-        return Err(ConnectorDiscoveryError::CallerNotSupported(supported));
-    };
-    Ok(ConnectorDiscovery {
-        endpoint: document.endpoint,
-        bearer_token: token,
-        context_headers: document.context_headers,
-        effect_tools: document.effect_tools,
-        control_tools: document.control_tools,
-        peer_key: document.peer_key,
-    })
+    document.for_caller(provider)
+}
+
+impl DiscoveryDocument {
+    pub(crate) fn for_caller(
+        self,
+        provider: &str,
+    ) -> Result<ConnectorDiscovery, ConnectorDiscoveryError> {
+        // Membership is decided by the published capability set, not by a list of
+        // known names compiled into this binary.
+        let Some(token) = self.tokens.get(provider).cloned() else {
+            let mut supported = self.tokens.into_keys().collect::<Vec<_>>();
+            supported.sort();
+            return Err(ConnectorDiscoveryError::CallerNotSupported(supported));
+        };
+        Ok(ConnectorDiscovery {
+            endpoint: self.endpoint,
+            bearer_token: token,
+            context_headers: self.context_headers,
+            effect_tools: self.effect_tools,
+            control_tools: self.control_tools,
+            peer_key: self.peer_key,
+        })
+    }
 }
 
 /// The caller-side deadlines one exchange admits: the connector lets a
@@ -2861,6 +3008,38 @@ mod tests {
         fs::remove_dir_all(&root).unwrap();
     }
 
+    #[test]
+    fn embedded_policies_fail_before_holder_declaration_or_publication() {
+        let make = || {
+            let (app, definition) = fixture_parts(InProcessBackend::new(|_| Ok(Value::Null)));
+            EmbeddedServiceSpec::from_dispatcher(app, definition, vec![])
+        };
+        for case in 0..6 {
+            let mut spec = make();
+            match case {
+                0 => spec.callers.clear(),
+                1 => spec.callers.push(spec.callers[0].clone()),
+                2 => spec.control_tools.push("missing".into()),
+                3 => spec.effect_tools.push("missing".into()),
+                4 => {
+                    let field = ContextField::new("tag", "x-tag", "FIXTURE_TAG").unwrap();
+                    spec.context_headers = vec![field.clone(), field];
+                }
+                _ => spec.context_headers.push(ContextField {
+                    attribute: "tag".into(),
+                    header: "authorization".into(),
+                    env: "FIXTURE_TAG".into(),
+                }),
+            }
+            assert!(
+                HttpService::start_declared(spec, |_, _| panic!(
+                    "invalid spec reached publication"
+                ))
+                .is_err()
+            );
+        }
+    }
+
     /// `start_declared` completes the caller's declaration inside the
     /// startup window: the endpoint exists — the listener is bound and
     /// the generation drawn — but discovery is not yet written and the
@@ -2880,9 +3059,7 @@ mod tests {
             let declared = Arc::clone(&declared);
             let discovery = root.join("discovery.json");
             HttpService::start_declared(
-                dispatcher,
-                definition,
-                Vec::new(),
+                EmbeddedServiceSpec::from_dispatcher(dispatcher, definition, Vec::new()),
                 move |generation, endpoint| {
                     assert!(
                         !discovery.exists(),
@@ -2915,9 +3092,10 @@ mod tests {
         let (dispatcher, definition) =
             fixture_parts(InProcessBackend::new(|_| Ok(serde_json::json!({}))));
         assert!(
-            HttpService::start_declared(dispatcher, definition, Vec::new(), |_, _| {
-                Err(anyhow!("declaration refused"))
-            })
+            HttpService::start_declared(
+                EmbeddedServiceSpec::from_dispatcher(dispatcher, definition, Vec::new()),
+                |_, _| { Err(anyhow!("declaration refused")) }
+            )
             .is_err(),
             "a refused declaration is a startup failure, not a published service"
         );

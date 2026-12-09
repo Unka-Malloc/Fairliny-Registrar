@@ -52,8 +52,11 @@ struct BackendTable {
     args: Vec<String>,
     protocol: String,
     workflow_id: Option<String>,
+    method: Option<String>,
+    result_pointer: Option<String>,
     /// The argv template each tool call renders; must hold at least one
     /// `{request}` element substituted with the serialized call envelope.
+    #[serde(default)]
     invoke: Vec<String>,
     /// Explicit environment overrides layered on the inherited environment.
     #[serde(default)]
@@ -222,8 +225,14 @@ impl BackendTable {
             self.invoke.clone(),
         )?;
         if let Some(workflow_id) = &self.workflow_id {
+            ensure!(
+                self.protocol != "jsonrpc.stdio.v2",
+                "flr_native_spec_invalid"
+            );
             spec.workflow_id = workflow_id.clone();
         }
+        spec.method = self.method.clone();
+        spec.result_pointer = self.result_pointer.clone();
         spec.env = self.env.clone();
         spec.validate()?;
         Ok(spec)
