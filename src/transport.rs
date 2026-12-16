@@ -28,6 +28,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 const DISCOVERY_SCHEMA: &str = "flr.discovery.v1";
+pub(crate) const MAX_DISCOVERY_BYTES: usize = 16 * 1024;
 const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
 const MAX_HTTP_CONNECTIONS: usize = 32;
 const MAX_SESSIONS: usize = 64;
@@ -2014,11 +2015,11 @@ fn write_discovery(path: &Path, document: &DiscoveryDocument) -> Result<()> {
         return Err(anyhow!("flr_discovery_invalid"));
     }
     let text = serde_json::to_string(document)?;
-    private_state::atomic_write_private_text_bounded(path, &text, 16 * 1024)
+    private_state::atomic_write_private_text_bounded(path, &text, MAX_DISCOVERY_BYTES)
 }
 
 pub(crate) fn read_discovery(path: &Path) -> Result<DiscoveryDocument> {
-    let text = private_state::read_existing_private_text_bounded(path, 16 * 1024)?
+    let text = private_state::read_existing_private_text_bounded(path, MAX_DISCOVERY_BYTES)?
         .ok_or_else(|| anyhow!("flr_discovery_unavailable"))?;
     let document: DiscoveryDocument =
         serde_json::from_str(&text).map_err(|_| anyhow!("flr_discovery_invalid"))?;
@@ -2097,7 +2098,7 @@ fn lowercase_hex(value: &str, length: usize) -> bool {
 }
 
 fn cleanup_discovery_generation(path: &Path, generation: &str) {
-    let owned = private_state::read_existing_private_text_bounded(path, 16 * 1024)
+    let owned = private_state::read_existing_private_text_bounded(path, MAX_DISCOVERY_BYTES)
         .ok()
         .flatten()
         .and_then(|text| serde_json::from_str::<Value>(&text).ok())
@@ -2542,20 +2543,9 @@ mod tests {
 
     fn context_fields() -> Vec<ContextField> {
         vec![
-            ContextField::new(
-                "conversationId",
-                "x-fixture-conversation",
-                "FIXTURE_CONVERSATION",
-            )
-            .unwrap(),
-            ContextField::new("membershipId", "x-fixture-membership", "FIXTURE_MEMBERSHIP")
-                .unwrap(),
-            ContextField::new(
-                "parentDispatchId",
-                "x-fixture-parent-dispatch",
-                "FIXTURE_PARENT_DISPATCH",
-            )
-            .unwrap(),
+            ContextField::new("scopeId", "x-fixture-scope", "FIXTURE_SCOPE").unwrap(),
+            ContextField::new("regionId", "x-fixture-region", "FIXTURE_REGION").unwrap(),
+            ContextField::new("traceId", "x-fixture-trace", "FIXTURE_TRACE").unwrap(),
         ]
     }
 
@@ -2836,7 +2826,7 @@ mod tests {
 
     #[test]
     fn caller_context_headers_are_closed_identifiers() {
-        assert!(valid_context_header("membership:fixture-1"));
+        assert!(valid_context_header("region:fixture-1"));
         assert!(!valid_context_header("../private"));
         assert!(!valid_context_header("line\nbreak"));
     }
@@ -2845,30 +2835,24 @@ mod tests {
     fn later_request_reuses_session_caller_binding() {
         let fields = context_fields();
         let mut initial = SessionCallerBinding::new();
-        initial.insert("conversationId".to_owned(), "conversation:one".to_owned());
-        initial.insert("membershipId".to_owned(), "membership:caller".to_owned());
+        initial.insert("scopeId".to_owned(), "scope:one".to_owned());
+        initial.insert("regionId".to_owned(), "region:caller".to_owned());
         let reused = merge_session_caller_binding(&initial, &HashMap::new(), &fields);
+        assert_eq!(reused.get("scopeId").map(String::as_str), Some("scope:one"));
         assert_eq!(
-            reused.get("conversationId").map(String::as_str),
-            Some("conversation:one")
-        );
-        assert_eq!(
-            reused.get("membershipId").map(String::as_str),
-            Some("membership:caller")
+            reused.get("regionId").map(String::as_str),
+            Some("region:caller")
         );
         let mut headers = HashMap::new();
-        headers.insert(
-            "x-fixture-conversation".to_owned(),
-            "conversation:two".to_owned(),
-        );
+        headers.insert("x-fixture-scope".to_owned(), "scope:two".to_owned());
         let overridden = merge_session_caller_binding(&initial, &headers, &fields);
         assert_eq!(
-            overridden.get("conversationId").map(String::as_str),
-            Some("conversation:two")
+            overridden.get("scopeId").map(String::as_str),
+            Some("scope:two")
         );
         assert_eq!(
-            overridden.get("membershipId").map(String::as_str),
-            Some("membership:caller")
+            overridden.get("regionId").map(String::as_str),
+            Some("region:caller")
         );
         // Undeclared headers never enter the caller scope.
         let mut foreign = HashMap::new();
@@ -2885,13 +2869,13 @@ mod tests {
             endpoint: "http://127.0.0.1:34567/mcp".to_owned(),
             generation: "a".repeat(32),
             tokens: HashMap::from([
-                ("antigravity".to_owned(), "b".repeat(64)),
-                ("claude-code".to_owned(), "a".repeat(64)),
-                ("codex".to_owned(), "c".repeat(64)),
-                ("cursor".to_owned(), "d".repeat(64)),
+                ("caller-d".to_owned(), "b".repeat(64)),
+                ("caller-c".to_owned(), "a".repeat(64)),
+                ("caller-a".to_owned(), "c".repeat(64)),
+                ("caller-b".to_owned(), "d".repeat(64)),
             ]),
             context_headers: context_fields(),
-            effect_tools: vec!["delegate".to_owned()],
+            effect_tools: vec!["apply".to_owned()],
             control_tools: vec!["cancel".to_owned()],
             peer_key: "e".repeat(64),
         };
@@ -2907,10 +2891,14 @@ mod tests {
             assert!(!valid_discovery_document(&document));
         }
         let mut uppercase = valid();
-        uppercase.tokens.insert("codex".to_owned(), "A".repeat(64));
+        uppercase
+            .tokens
+            .insert("caller-a".to_owned(), "A".repeat(64));
         assert!(!valid_discovery_document(&uppercase));
         let mut truncated = valid();
-        truncated.tokens.insert("codex".to_owned(), "c".repeat(63));
+        truncated
+            .tokens
+            .insert("caller-a".to_owned(), "c".repeat(63));
         assert!(!valid_discovery_document(&truncated));
         let mut empty = valid();
         empty.tokens.clear();
@@ -2918,7 +2906,7 @@ mod tests {
         let mut malformed_id = valid();
         malformed_id
             .tokens
-            .insert("Codex CLI".to_owned(), "e".repeat(64));
+            .insert("Bad Caller".to_owned(), "e".repeat(64));
         assert!(!valid_discovery_document(&malformed_id));
         let mut bad_header = valid();
         bad_header.context_headers.push(ContextField {

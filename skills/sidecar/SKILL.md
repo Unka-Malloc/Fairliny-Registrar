@@ -12,13 +12,18 @@ own process serving declaratively-registered tool services.
 
 - `services.toml` — the registration file (`[server]`, `[[context]]`,
   `[[service]]` with `callers`, `control`, `[service.backend]`,
-  `[[service.tools]]`). Validated before anything binds: duplicate tool
+  `[[service.tools]]` and/or `[service.catalog]`). Validated before anything binds: duplicate tool
   names across services, unknown `control` entries, non-closed schemas,
   malformed backends and an out-of-range `top_k` all fail startup.
   `[server] projection = "top_k"` with `top_k = <1..100>` enables
   query-bearing `tools/list` schema projection; omit it (or set `"full"`)
   for the traditional complete list. A query-less list is always full, and
   `tools/search` works in either mode.
+- `[service.catalog]` selects `args` for CLI discovery or `method` for
+  `jsonrpc.stdio.v2`. On start and reload the sidecar appends one
+  `flr.catalog.v1` snapshot after static tools. Use `catalog_pointer`
+  relative to CLI stdout or the RPC result for wrapped replies. See the
+  [catalog contract](../../docs/integration-modes.md#automatic-catalog-sync).
 - State root — resolves as `--home`, then `FLR_HOME`, then the platform
   user-data dir. Holds owner-only `discovery.json` (endpoint, generation,
   per-caller bearer tokens). Every command touching a running sidecar needs
@@ -30,7 +35,7 @@ own process serving declaratively-registered tool services.
 flr serve --config services.toml            # foreground (supervisors)
 flr service start --config services.toml    # detached
 flr service status                          # {"service":"flr","state":"running"}
-flr service reload --config services.toml   # new generation, live swap
+flr service reload --config services.toml   # stop, rebuild and start
 flr service stop                            # withdraws discovery
 ```
 
@@ -61,7 +66,7 @@ is never resent — it reports `mcp_outcome_unknown` (below).
 - A `--caller` absent from every registration's `callers` is refused before
   the first frame, with stderr naming the admitted set.
 - `[[context]]` fields become env vars the connector forwards as headers:
-  set `<env>` (e.g. `MESH_CONVERSATION_ID`) on the connector process
+  set `<env>` (e.g. `EXAMPLE_SCOPE`) on the connector process
   to bind that attribute into the caller scope for every call.
 - An `effect` tool whose request was sent but whose answer is lost reports
   `mcp_outcome_unknown` (`requestMayHaveExecuted`, `retryable=false`); a
@@ -81,10 +86,8 @@ so a cancel reaches the backend while an ordinary call is still running.
 
 ## Presets
 
-`presets/subagents.toml` is the reference registration: a host's five
-admitted tools, its caller set, its child protocol and its control
-reservation — copy the shape, keep your own `callers` honest, mark
-`effect = true` on effect-bearing tools. Presets ship registrations, not
-backend binaries: install the host's adapter so `service.backend.program`
-resolves (PATH lookup or an absolute path) before `service start`.
-`flr-stub-backend` is a compatible echo stand-in for a smoke run.
+`presets/example.toml` demonstrates two synthetic callers and four item
+tools, with `item_cancel` on the reserved channel. Copy it and replace
+`example-backend` with a compatible executable, such as `flr-stub-backend`
+for an echo test. Configure the caller allowlist and mark effect-bearing
+tools with `effect = true`.

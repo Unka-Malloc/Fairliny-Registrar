@@ -15,7 +15,7 @@ use crate::application::{
 use crate::backend::{NativeBackend, NativeSpec, REQUEST_PLACEHOLDER};
 use crate::registry::{ContextField, Registration, ToolSpec};
 use crate::search::{DEFAULT_PROJECTION_LIMIT, MAX_SEARCH_LIMIT, ToolProjection};
-use crate::{McpServerDefinition, Registry};
+use crate::{CatalogSource, McpMessage, McpServerDefinition, Registry, encode_http_body};
 use anyhow::{Result, anyhow, ensure};
 use serde::Deserialize;
 use serde_json::Value;
@@ -44,7 +44,7 @@ enum ProjectionTable {
     TopK,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct BackendTable {
     program: String,
@@ -78,7 +78,7 @@ struct ToolTable {
     input_schema_json: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ServiceTable {
     name: String,
@@ -89,13 +89,14 @@ struct ServiceTable {
     #[serde(default)]
     control: Vec<String>,
     backend: BackendTable,
+    catalog: Option<CatalogSource>,
     /// The ordered tool catalog; each entry declares `name`, optional
     /// `description`, optional `effect` and exactly one input schema form.
-    #[serde(rename = "tools")]
+    #[serde(default)]
     tools: Vec<ToolTable>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ServicesFile {
     server: Option<ServerTable>,
@@ -137,26 +138,23 @@ fn build(file: &ServicesFile) -> Result<(Dispatcher, McpServerDefinition, Vec<Co
     let mut registrations = Vec::with_capacity(file.service.len());
     for service in &file.service {
         let backend = BackendTable::spec(&service.backend)?;
-        let control: BTreeSet<&str> = service.control.iter().map(String::as_str).collect();
-        let declared: BTreeSet<&str> = service
-            .tools
-            .iter()
-            .map(|tool| tool.name.as_str())
-            .collect();
-        ensure!(
-            control.iter().all(|name| declared.contains(name)),
-            "flr_control_tool_undeclared"
-        );
+        let mut control: BTreeSet<&str> = service.control.iter().map(String::as_str).collect();
         let mut tools = Vec::with_capacity(service.tools.len());
         for tool in &service.tools {
             tools.push(ToolSpec::declared(
                 &tool.name,
                 tool.description.as_deref(),
                 tool.input_schema()?,
-                control.contains(tool.name.as_str()),
+                control.remove(tool.name.as_str()),
                 tool.effect,
             )?);
         }
+        if let Some(source) = &service.catalog {
+            for item in backend.discover_catalog(source)?.tools {
+                tools.push(item.tool_spec(control.remove(item.name.as_str()))?);
+            }
+        }
+        ensure!(control.is_empty(), "flr_control_tool_undeclared");
         registrations.push(Registration::new(
             service.name.clone(),
             service.version.clone().unwrap_or_else(|| "1".to_owned()),
@@ -167,6 +165,13 @@ fn build(file: &ServicesFile) -> Result<(Dispatcher, McpServerDefinition, Vec<Co
     }
     let dispatcher = Dispatcher::new(Registry::new(registrations)?)
         .with_tool_projection(tool_projection(file.server.as_ref())?);
+    if file.service.iter().any(|service| service.catalog.is_some()) {
+        // Readiness needs an unprojected tools/list. Individually bounded
+        // sources can still overflow that frame when merged.
+        let tools = Value::Array(dispatcher.registry().catalog());
+        let list = McpMessage::success(2_i64, [("tools".into(), tools)].into_iter().collect());
+        encode_http_body(&list, MAX_MCP_FRAME_BYTES)?;
+    }
 
     // The server definition borrows 'static strings by design; the deployed
     // identity lives for the rest of this process, so it is interned once
@@ -295,7 +300,7 @@ mod tests {
             r##"
 [[service]]
 name = "alpha"
-callers = ["codex"]
+callers = ["caller-a"]
 [service.backend]
 program = "backend-bin"
 args = ["serve"]
@@ -307,7 +312,7 @@ input_schema = {type = "object", additionalProperties = false, properties = {}, 
 "##,
         );
         let (dispatcher, definition, context) = build(&file).unwrap();
-        assert_eq!(dispatcher.caller_providers(), vec!["codex"]);
+        assert_eq!(dispatcher.caller_providers(), vec!["caller-a"]);
         assert_eq!(dispatcher.catalog_names(), vec!["alpha_tool"]);
         assert_eq!(dispatcher.tool_projection(), ToolProjection::Full);
         assert_eq!(definition.server_name, "flr");
@@ -322,7 +327,7 @@ input_schema = {type = "object", additionalProperties = false, properties = {}, 
                 r#"{settings}
 [[service]]
 name = "alpha"
-callers = ["codex"]
+callers = ["caller-a"]
 [service.backend]
 program = "a"
 protocol = "flr.stdio.v1"
@@ -375,7 +380,7 @@ input_schema = {{type = "object", additionalProperties = false, properties = {{}
         let service = r##"
 [[service]]
 name = "alpha"
-callers = ["codex"]
+callers = ["caller-a"]
 [service.backend]
 program = "a"
 protocol = "flr.stdio.v1"
@@ -385,7 +390,7 @@ name = "shared"
 input_schema_json = "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{}}"
 [[service]]
 name = "beta"
-callers = ["cursor"]
+callers = ["caller-b"]
 [service.backend]
 program = "b"
 protocol = "flr.stdio.v1"
@@ -407,7 +412,7 @@ input_schema_json = "{\"type\":\"object\",\"additionalProperties\":false,\"prope
             r##"
 [[service]]
 name = "alpha"
-callers = ["codex"]
+callers = ["caller-a"]
 control = ["not_a_tool"]
 [service.backend]
 program = "a"
@@ -446,16 +451,16 @@ input_schema_json = "{\"type\":\"object\",\"additionalProperties\":false,\"prope
         let file = file(
             r##"
 [[context]]
-attribute = "conversationId"
+attribute = "scopeId"
 header = "x-a-one"
 env = "A_ONE"
 [[context]]
-attribute = "conversationId"
+attribute = "scopeId"
 header = "x-a-two"
 env = "A_TWO"
 [[service]]
 name = "alpha"
-callers = ["codex"]
+callers = ["caller-a"]
 [service.backend]
 program = "a"
 protocol = "flr.stdio.v1"

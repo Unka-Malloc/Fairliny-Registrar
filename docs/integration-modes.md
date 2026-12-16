@@ -140,9 +140,9 @@ version = "1.0.0"
 
 # Optional caller-context fields: session header -> caller attribute.
 [[context]]
-attribute = "conversationId"
-header = "x-my-conversation-id"
-env = "MY_MCP_CONVERSATION_ID"
+attribute = "scope"
+header = "x-example-scope"
+env = "EXAMPLE_SCOPE"
 
 [[service]]
 name = "alpha"
@@ -222,33 +222,151 @@ Omit `invoke` to send `{name, arguments, caller}` directly as `params`;
 omit `result_pointer` to return `/result` without unwrapping it. A reply
 must echo the string ID; progress notifications do not settle a call.
 
+## Automatic catalog sync
+
+Use one descriptor table for CLI commands or RPC methods and MCP tools.
+The backend exports this JSON document, either directly or in an envelope:
+
+```json
+{
+  "schema": "flr.catalog.v1",
+  "tools": [{
+    "name": "sample",
+    "description": "Return a sample",
+    "inputSchema": {
+      "type": "object", "additionalProperties": false,
+      "properties": {"text": {"type": "string"}}, "required": ["text"]
+    },
+    "effect": false,
+    "control": false
+  }]
+}
+```
+
+The document and descriptors reject unknown fields. Names are 1–64 ASCII
+letters, digits, `_` or `-`. Omit `description` to use the name; otherwise
+provide nonblank text. `inputSchema` (also accepted as `input_schema`) must
+have the same closed object shape as a static tool, including a `properties`
+object. Every entry **requires a boolean `effect`**. Mark any operation
+whose replay could repeat a side effect `true`: a lost reply after sending
+then yields `mcp_outcome_unknown`, never a retry. `control` defaults to
+`false`; either `control: true` or the service's `control` list reserves
+the control channel.
+
+### Discover with a CLI command
+
+```toml
+[[service]]
+name = "sample-service"
+callers = ["caller-a"]
+
+[service.backend]
+program = "example-backend"
+args = ["serve"]
+protocol = "flr.stdio.v1"
+invoke = ["run", "{request}"]
+
+[service.catalog]
+args = ["catalog", "--json"]
+timeout_ms = 5000
+```
+
+Discovery runs the same `program` with the catalog `args` **instead of**
+the serving arguments, without a shell. For a command that reads stdin,
+use `args = []` or its required switches and set `stdin` to the literal
+payload, for example `stdin = '{"format":"json"}'`. No newline is added.
+The child receives EOF and must write one JSON document to stdout and exit
+successfully. The invocation backend still handles calls by tool name.
+
+### Discover with JSON-RPC
+
+Replace both tables above with:
+
+```toml
+[service.backend]
+program = "example-backend"
+args = ["serve", "--stdio"]
+protocol = "jsonrpc.stdio.v2"
+method = "commands.execute"
+
+[service.catalog]
+method = "rpc.discover"
+params = { format = "json" }
+catalog_pointer = "/data"
+```
+
+Discovery starts a separate child with the backend `args` and sends one
+NDJSON JSON-RPC 2.0 request with a string ID and `params` (object or array,
+default `{}`). It ignores progress notifications, requires the matching
+successful reply, then closes stdin. The child must exit successfully.
+The backend's `method`, `invoke` and `result_pointer` apply only to tool
+calls, never to discovery.
+
+In either mode, `catalog_pointer` is an optional RFC 6901 JSON Pointer
+relative to the CLI output or the JSON-RPC **result**. Omit it for a raw
+catalog. `"/data"` selects the catalog in `{"data": ...}` or
+`{"jsonrpc":"2.0","id":"1","result":{"data": ...}}`. An invalid or
+missing pointer target fails startup.
+
+### Snapshot and limits
+
+Configure exactly one `args` or `method` source per `[service.catalog]`.
+Both inherit the full environment plus `[service.backend.env]` overrides.
+Use a trusted, read-only discovery operation. Each discovery has a
+`timeout_ms` of 1–60,000 (default 5,000) through child exit. Stdin and
+stdout are each bounded to 1 MiB, including RPC framing and progress.
+Discovery never imposes a tool execution deadline.
+
+The default MCP frame limit is 1 MiB per encoded message. A tool reply
+includes both `content[0].text` and `structuredContent`, so the serialized
+payload must fit twice, including JSON escaping and the response envelope.
+Larger replies return `mcp_result_too_large` with the original request ID.
+
+Each serving generation discovers once before binding. Static
+`[[service.tools]]` entries come first, followed by the returned tools in
+order. The combined service cannot be empty. Unknown control names, any
+duplicate tool name within or across services, invalid schemas, malformed
+replies and a merged full list exceeding the MCP frame bound all refuse
+startup. `tools/list`, `tools/search`, Top-K and `tools/call` use this one
+snapshot and the existing caller policy. `flr service reload` stops the
+previous generation and discovers again; a failed reload leaves the
+service stopped. `status` and `stop` do not run discovery.
+
+### Rust SDK
+
+Use `Registration::from_capabilities` with a `&[CapabilityDescriptor]`
+and either backend. `CapabilityCatalog::new` wraps an owned descriptor
+table for serialization. `CapabilityCatalog::from_json` decodes a raw
+document; `NativeSpec::discover_catalog` runs the same discovery as TOML:
+
+```rust,no_run
+use fairliny_registrar::{CatalogSource, NativeBackend, NativeSpec, Registration};
+
+fn registration() -> anyhow::Result<Registration> {
+    let spec = NativeSpec::new("example-backend", vec!["serve".into()],
+                               "jsonrpc.stdio.v2", vec![])?;
+    let catalog = spec.discover_catalog(&CatalogSource {
+        method: Some("rpc.discover".into()),
+        ..Default::default()
+    })?;
+    Registration::from_capabilities("sample-service", "1", &catalog.tools,
+        vec!["caller-a".into()], NativeBackend::new(spec)?)
+}
+```
+
 ## 3. Presets
 
-`presets/subagents.toml` is a worked example: a host's five admitted
-subagent tools routed to `mesh-host subagents execute --stdin-json` over
-`mesh.stdio.v1`, `subagent_cancel` on the control channel, and the
-adapter-registry caller set (`antigravity`, `claude-code`, `codex`,
-`cursor`).
+`presets/example.toml` is a synthetic registration for `caller-a` and
+`caller-b`. The connector forwards `EXAMPLE_SCOPE` as the `scope` caller
+attribute when set. `item_list` and `item_inspect` are read-only.
+`item_apply` and `item_cancel` are effect-bearing, and `item_cancel` uses
+the reserved control channel.
 
-A preset ships the registration, never the backend binary: before launch,
-install the host's adapter so `[service.backend].program` resolves — on
-`PATH`, or as an absolute path — and keep the `callers` list honest. The
-catalog publishes without it, but the first tool call needs the child. For
-a no-adapter smoke run the repository ships `flr-stub-backend`, a
-compatible framed-protocol child that echoes each call's request; point
-`program` at it and the preset runs end to end.
-
-Read-only tools (`subagents_list`, `subagent_probe`) keep no
-`effect` flag and no channel reservation. Effect-bearing tools
-(`subagent_delegate`, `subagent_continue`, `subagent_cancel`)
-are marked `effect = true` so a mid-flight transport failure reports an
-uncertain outcome instead of a retry — the semantics live in the
-dispatcher; the *which-tools* decision lives in the preset.
-
-Extending a host's remote surface is additive: add `[[service]]` blocks or
-more `[[service.tools]]`, keep each registration's `callers` honest, and
-mark `effect = true` on anything whose re-execution would double a real
-world effect.
+Copy the preset and replace `example-backend` with a program on `PATH`
+or an absolute path. The program must speak `flr.stdio.v1`. For an echo
+test use `flr-stub-backend`. Start `flr serve --config <copy>` and run
+`flr connector --caller caller-a` with the same `FLR_HOME`. Supply your
+own caller allowlist, schemas and effect flags before deployment.
 
 ## Tool search (all modes)
 
@@ -258,13 +376,13 @@ whole union first:
 
 ```json
 {"jsonrpc":"2.0","id":2,"method":"tools/search",
- "params":{"query":"delete a conversation","limit":5}}
+ "params":{"query":"delete a collection","limit":5}}
 ```
 
 The engine tokenizes tool names, descriptions and declared schema prose,
 ranks them with Okapi BM25, then reranks the candidates with a lightweight
 local semantic pass: cosine similarity over padded character trigrams, which
-bridges morphology (`delete`/`deletion`) and small typos (`conversaton`) with
+bridges morphology (`delete`/`deletion`) and small typos (`subscripton`) with
 no model, network call or host vocabulary. It returns complete, callable
 catalog entries for the best `limit` matches (default 10, max 100), each
 blended score, `semanticRerank: true`, and the total number of BM25-matching
@@ -286,7 +404,7 @@ Then `tools/list` accepts the same natural-language intent:
 
 ```json
 {"jsonrpc":"2.0","id":2,"method":"tools/list",
- "params":{"query":"delete a conversation","limit":5}}
+ "params":{"query":"delete a collection","limit":5}}
 ```
 
 It returns only the ranked schemas (`limit` may be smaller than, but not

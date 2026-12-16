@@ -1,7 +1,7 @@
 //! Thin stdio connector for the dispatcher's loopback HTTP service.
 //!
 //! This module owns no tools, catalog, repeat-attempt policy, caller
-//! adaptation or conversation state. One stdio frame maps to one
+//! adaptation or application state. One stdio frame maps to one
 //! authenticated loopback HTTP request and one response frame. The caller
 //! context mapping and the no-replay tool list arrive inside the published
 //! discovery document — the connector learns them, it does not carry them.
@@ -921,20 +921,20 @@ mod tests {
     #[test]
     fn caller_identity_is_exact_and_non_ambiguous() {
         assert_eq!(
-            caller_provider(args(&["--caller", "cursor"]), None).unwrap(),
-            "cursor"
+            caller_provider(args(&["--caller", "caller-b"]), None).unwrap(),
+            "caller-b"
         );
         assert_eq!(
-            caller_provider(std::iter::empty(), Some("codex".into())).unwrap(),
-            "codex"
+            caller_provider(std::iter::empty(), Some("caller-a".into())).unwrap(),
+            "caller-a"
         );
         assert_eq!(
-            caller_provider(args(&["--caller", "cursor"]), Some("codex".into())).unwrap_err(),
+            caller_provider(args(&["--caller", "caller-b"]), Some("caller-a".into())).unwrap_err(),
             CallerRejection::Conflicting
         );
         assert_eq!(
-            caller_provider(args(&["--caller", "claude-code"]), None).unwrap(),
-            "claude-code"
+            caller_provider(args(&["--caller", "caller-c"]), None).unwrap(),
+            "caller-c"
         );
         // Membership is not decided here: a declared name this build does not
         // recognise is refused against the published capability set instead,
@@ -960,35 +960,35 @@ mod tests {
             CallerRejection::Unexpected
         );
         assert_eq!(
-            caller_provider(args(&["--caller", "cursor", "extra"]), None).unwrap_err(),
+            caller_provider(args(&["--caller", "caller-b", "extra"]), None).unwrap_err(),
             CallerRejection::Unexpected
         );
 
-        let supported = vec!["codex".to_owned(), "cursor".to_owned()];
+        let supported = vec!["caller-a".to_owned(), "caller-b".to_owned()];
         let undeclared = CallerRejection::Undeclared.describe(&supported, CALLER_ENV);
         assert!(undeclared.contains("is not declared"), "{undeclared}");
         assert!(undeclared.contains("FLR_CALLER"), "{undeclared}");
         assert!(
-            undeclared.contains("(supported: codex, cursor)"),
+            undeclared.contains("(supported: caller-a, caller-b)"),
             "{undeclared}"
         );
 
         let unsupported = CallerRejection::NotAdmitted {
-            provider: "grok".to_owned(),
+            provider: "unlisted".to_owned(),
         }
         .describe(&supported, CALLER_ENV);
         assert!(
-            unsupported.contains("'grok' is not an admitted caller"),
+            unsupported.contains("'unlisted' is not an admitted caller"),
             "{unsupported}"
         );
-        assert!(unsupported.contains("codex, cursor"), "{unsupported}");
+        assert!(unsupported.contains("caller-a, caller-b"), "{unsupported}");
 
         let unknown = CallerRejection::NotAdmitted {
-            provider: "claude".to_owned(),
+            provider: "unknown".to_owned(),
         }
         .describe(&supported, CALLER_ENV);
         assert!(
-            unknown.contains("'claude' is not an admitted caller"),
+            unknown.contains("'unknown' is not an admitted caller"),
             "{unknown}"
         );
 
@@ -1036,12 +1036,9 @@ mod tests {
     #[test]
     fn home_flag_splits_from_caller_arguments() {
         let (caller_args, home) =
-            split_home(&args(&["--caller", "codex", "--home", "/tmp/fixture-home"])).unwrap();
-        assert_eq!(caller_args, args(&["--caller", "codex"]));
-        assert_eq!(
-            home.as_deref(),
-            Some(std::path::Path::new("/tmp/fixture-home"))
-        );
+            split_home(&args(&["--caller", "caller-a", "--home", "fixture-home"])).unwrap();
+        assert_eq!(caller_args, args(&["--caller", "caller-a"]));
+        assert_eq!(home.as_deref(), Some(std::path::Path::new("fixture-home")));
         let (caller_args, home) = split_home(&args(&[])).unwrap();
         assert!(caller_args.is_empty() && home.is_none());
         assert!(split_home(&args(&["--home"])).is_err());

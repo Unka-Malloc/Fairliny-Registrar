@@ -3,8 +3,8 @@
 //! The state root resolves once per process: an explicit override installed by
 //! the embedding host (`--home` / [`set_state_root_override`]), then the
 //! `FLR_HOME` environment variable, then the platform user-data directory.
-//! All custody primitives — owner-only directories, link rejection, bounded
-//! reads, atomic publishes — are the lifted contract unchanged.
+//! State directories are owner-only. File operations reject links, bound
+//! reads and publish updates atomically.
 
 use anyhow::{Result, anyhow};
 use std::{
