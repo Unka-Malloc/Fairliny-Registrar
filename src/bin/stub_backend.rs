@@ -40,6 +40,33 @@ fn work_dir() -> Option<PathBuf> {
     env::var_os("FLR_STUB_DIR").map(PathBuf::from)
 }
 
+fn record(event: &str) {
+    if let Some(root) = work_dir() {
+        let mut log = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(root.join(event))
+            .unwrap();
+        writeln!(log, "once").unwrap();
+    }
+}
+
+fn catalog() -> String {
+    assert_eq!(env::var("FLR_STUB_MARKER").as_deref(), Ok("env-alive"));
+    assert_eq!(env::var("FLR_STUB_OVERRIDE").as_deref(), Ok("service"));
+    record("discoveries");
+    let root = work_dir().unwrap();
+    if root.join("stall").exists() {
+        thread::sleep(Duration::from_secs(10));
+    }
+    fs::read_to_string(root.join("catalog.json")).unwrap()
+}
+
+fn drop_reply() -> ! {
+    record("drops");
+    std::process::exit(0)
+}
+
 fn wait_for_release() {
     let Some(root) = work_dir() else {
         return;
@@ -73,7 +100,7 @@ fn execute(request: &Value) -> Value {
             // The request was read and the child dies before answering:
             // exactly the post-write failure an effect call must never
             // replay after.
-            "fixture_drop" => std::process::exit(0),
+            "fixture_drop" => drop_reply(),
             _ => {}
         }
     }
@@ -85,8 +112,23 @@ fn execute(request: &Value) -> Value {
 }
 
 fn main() -> ExitCode {
-    if env::args().nth(1).as_deref() == Some("--embedded") {
-        return embedded_host::run();
+    match env::args().nth(1).as_deref() {
+        Some("--embedded") => return embedded_host::run(),
+        Some("--catalog") => {
+            println!("{}", catalog());
+            return ExitCode::SUCCESS;
+        }
+        Some("--catalog-stdin") => {
+            let request: Value = serde_json::from_reader(std::io::stdin().lock()).unwrap();
+            assert_eq!(request, json!({"wrapped":true}));
+            println!("{{\"data\":{}}}", catalog());
+            return ExitCode::SUCCESS;
+        }
+        Some("--catalog-fail") => {
+            println!("{}", catalog());
+            return ExitCode::FAILURE;
+        }
+        _ => {}
     }
     let stdin = std::io::stdin();
     let mut output = std::io::stdout();
@@ -110,7 +152,21 @@ fn main() -> ExitCode {
                 } else {
                     request["id"].clone()
                 };
-                json!({"jsonrpc":"2.0","id":id,"result":{"json":request}})
+                let result = match request["method"].as_str() {
+                    Some("fixture.discover") => {
+                        let document = serde_json::from_str::<Value>(&catalog()).unwrap();
+                        match &request["params"] {
+                            params if *params == json!({"wrapped":true}) => {
+                                json!({"data":document})
+                            }
+                            params if *params == json!({}) => document,
+                            _ => return ExitCode::FAILURE,
+                        }
+                    }
+                    _ if request["params"]["name"] == "fixture_drop" => drop_reply(),
+                    _ => json!({"json":request}),
+                };
+                json!({"jsonrpc":"2.0","id":id,"result":result})
             }
             Ok(request) => json!({
                 "protocol": request["protocol"],

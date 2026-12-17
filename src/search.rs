@@ -109,7 +109,7 @@ const DESCRIPTION_WEIGHT: u32 = 2;
 const SCHEMA_WEIGHT: u32 = 1;
 
 /// Stable English function words that carry no retrieval signal. Removing
-/// them keeps conversational intent ("what tool can delete a conversation?")
+/// them keeps a natural-language query ("what tool can delete a collection?")
 /// from rewarding whichever tool happens to contain "a" or "to".
 const STOPWORDS: &[&str] = &[
     "a", "all", "an", "and", "are", "as", "at", "be", "by", "for", "from", "has", "have", "i",
@@ -816,8 +816,8 @@ fn cosine(left: &HashMap<String, u32>, right: &HashMap<String, u32>) -> f64 {
 /// Split text into lowercase retrieval terms.
 ///
 /// ASCII runs become words (split on `snake_case`, camelCase and
-/// letter/digit boundaries), so `subagent_delegate` is searchable as
-/// `subagent`, `delegate`. Non-ASCII runs — CJK text above all —
+/// letter/digit boundaries), so `item_apply` is searchable as
+/// `item`, `apply`. Non-ASCII runs — CJK text above all —
 /// become character bigrams, which gives a wordless language useful
 /// overlap without inventing a dictionary. Single-character wide runs stay
 /// as one term so a one-word query is still retrievable.
@@ -933,13 +933,10 @@ mod tests {
     #[test]
     fn bm25_ranks_the_intent_matching_tool_first() {
         let catalog = vec![
+            tool("collection_list", "List every collection in the workspace"),
             tool(
-                "conversation_list",
-                "List every conversation in the workspace",
-            ),
-            tool(
-                "conversation_delete",
-                "Delete a conversation and all of its messages",
+                "collection_delete",
+                "Delete a collection and all of its items",
             ),
             tool(
                 "email_send",
@@ -948,10 +945,10 @@ mod tests {
             tool("file_read", "Read a file from the local disk"),
         ];
         let index = ToolSearchIndex::build(&catalog);
-        let results = index.search("remove a conversation with all messages", 3);
-        assert_eq!(results.total, 2, "only the conversation tools match");
+        let results = index.search("remove a collection with all items", 3);
+        assert_eq!(results.total, 2, "only the collection tools match");
         assert_eq!(results.matches.len(), 2);
-        assert_eq!(names(&catalog, &results)[0], "conversation_delete");
+        assert_eq!(names(&catalog, &results)[0], "collection_delete");
     }
 
     #[test]
@@ -1047,13 +1044,13 @@ mod tests {
     #[test]
     fn wide_text_is_indexed_as_character_bigrams() {
         let catalog = vec![
-            tool("conversation_delete", "删除一个会话以及其中的所有消息"),
-            tool("conversation_list", "列出工作区中的全部会话"),
+            tool("collection_delete", "删除一个集合以及其中的所有条目"),
+            tool("collection_list", "列出工作区中的全部集合"),
             tool("email_send", "发送一封电子邮件"),
         ];
         let index = ToolSearchIndex::build(&catalog);
-        let results = index.search("删除会话", 3);
-        assert_eq!(names(&catalog, &results)[0], "conversation_delete");
+        let results = index.search("删除集合", 3);
+        assert_eq!(names(&catalog, &results)[0], "collection_delete");
     }
 
     #[test]
@@ -1066,13 +1063,13 @@ mod tests {
                     "type": "object",
                     "additionalProperties": false,
                     "properties": {
-                        "conversationId": {
+                        "collectionId": {
                             "type": "string",
-                            "description": "Conversation selector"
+                            "description": "Collection selector"
                         },
                         "payload": {"type": "string"}
                     },
-                    "required": ["conversationId"]
+                    "required": ["collectionId"]
                 }
             }),
             json!({
@@ -1087,7 +1084,7 @@ mod tests {
             }),
         ];
         let index = ToolSearchIndex::build(&catalog);
-        let results = index.search("conversation selector", 2);
+        let results = index.search("collection selector", 2);
         assert_eq!(names(&catalog, &results)[0], "record_create");
     }
 
@@ -1096,37 +1093,34 @@ mod tests {
         let parts = tokenize("inputSchema");
         assert!(parts.contains(&"input".to_owned()));
         assert!(parts.contains(&"schema".to_owned()));
-        let wide = tokenize("删除会话");
+        let wide = tokenize("删除集合");
         assert!(wide.contains(&"删除".to_owned()));
-        assert!(wide.contains(&"会话".to_owned()));
+        assert!(wide.contains(&"集合".to_owned()));
         assert!(significant_terms("the and of").is_empty());
     }
 
     #[test]
     fn search_reports_total_matches_and_honours_the_bound() {
         let catalog = vec![
-            tool(
-                "conversation_delete",
-                "Delete a conversation and its messages",
-            ),
-            tool("conversation_list", "List every conversation"),
+            tool("collection_delete", "Delete a collection and its items"),
+            tool("collection_list", "List every collection"),
             tool("file_read", "Read a file"),
         ];
         let index = ToolSearchIndex::build(&catalog);
-        let all = index.search("conversation", MAX_SEARCH_LIMIT);
+        let all = index.search("collection", MAX_SEARCH_LIMIT);
         assert_eq!(all.total, 2);
-        let bounded = index.search("conversation", 1);
+        let bounded = index.search("collection", 1);
         assert_eq!(bounded.total, 2);
         assert_eq!(bounded.matches.len(), 1);
         // Equally-scored rows keep declaration order, so repeated queries
         // project the same subset.
         let tied = vec![
-            tool("first_remove", "Remove a conversation"),
-            tool("second_remove", "Remove a conversation"),
+            tool("first_remove", "Remove a collection"),
+            tool("second_remove", "Remove a collection"),
         ];
         let tied_index = ToolSearchIndex::build(&tied);
         assert_eq!(
-            names(&tied, &tied_index.search("remove conversation", 1)),
+            names(&tied, &tied_index.search("remove collection", 1)),
             vec!["first_remove"]
         );
         assert_eq!(index.search("zzzznonexistent", 5).total, 0);
@@ -1159,30 +1153,30 @@ mod tests {
     fn weighted_slices_let_one_field_outrank_another() {
         let documents = vec![
             vec![
-                TextSlice::new("conversation", 3),
+                TextSlice::new("collection", 3),
                 TextSlice::new("list rows", 1),
             ],
             vec![
                 TextSlice::new("inventory", 3),
-                TextSlice::new("conversation", 1),
+                TextSlice::new("collection", 1),
             ],
         ];
         let index = TextIndex::build_weighted(&documents);
-        assert_eq!(index.search("conversation", 2).matches[0].index, 0);
+        assert_eq!(index.search("collection", 2).matches[0].index, 0);
     }
 
     #[test]
     fn hybrid_search_surfaces_paraphrases_keyword_matching_misses() {
         let documents = [
-            "utility for the deletion of conversations",
+            "utility for the deletion of collections",
             "unrelated inventory bookkeeping entry",
         ];
         let index = TextIndex::build(&documents);
-        // `delete`/`deletion` and `conversation`/`conversations` share no
+        // `delete`/`deletion` and `collection`/`collections` share no
         // whole token, so pure BM25 recall is empty; only the trigram
         // semantic layer can find the paraphrase.
-        assert_eq!(index.search("delete a conversation", 2).total, 0);
-        let hybrid = index.search_hybrid("delete a conversation", 2);
+        assert_eq!(index.search("delete a collection", 2).total, 0);
+        let hybrid = index.search_hybrid("delete a collection", 2);
         assert_eq!(hybrid.matches[0].index, 0);
         assert!(hybrid.matches[0].score > 0.0);
     }
@@ -1196,24 +1190,24 @@ mod tests {
         let cases: [(&str, &str, [&str; 2]); 3] = [
             (
                 "en",
-                "permanently delete a conversation",
+                "permanently delete a collection",
                 [
-                    "utility for the deletion of conversations",
+                    "utility for the deletion of collections",
                     "unrelated inventory bookkeeping entry",
                 ],
             ),
             (
                 "fr",
-                "supprimer une conversation",
+                "supprimer une collection",
                 [
-                    "outil de suppression des conversations",
+                    "outil de suppression des collections",
                     "inventaire des enregistrements comptables",
                 ],
             ),
             (
                 "zh",
-                "删除会话与消息",
-                ["移除了全部会话记录", "发送电子邮件给收件人"],
+                "删除集合与条目",
+                ["移除了全部集合记录", "发送电子邮件给收件人"],
             ),
         ];
         for (language, query, documents) in cases {
@@ -1237,8 +1231,8 @@ mod tests {
     #[test]
     fn pairwise_similarity_detects_near_duplicates() {
         let documents = [
-            "delete a conversation and all of its messages",
-            "delete a conversation with every message it holds",
+            "delete a collection and all of its items",
+            "delete a collection with every item it holds",
             "upload a file to remote object storage",
         ];
         let index = TextIndex::build(&documents);
@@ -1297,11 +1291,11 @@ mod tests {
             TEXT_SEARCH_TOOL,
             json!({
                 "documents": [
-                    {"text": "knowledge note about conversation retention policy"},
-                    "code fragment that deduplicates conversation entries",
+                    {"text": "knowledge note about collection retention policy"},
+                    "code fragment that deduplicates collection entries",
                     "invoice rendering pipeline notes",
                 ],
-                "query": "conversation deduplication",
+                "query": "collection deduplication",
                 "limit": 2,
                 "mode": "hybrid",
             }),
@@ -1310,7 +1304,7 @@ mod tests {
         assert_eq!(result["mode"], "hybrid");
         assert!(result["total"].as_u64().unwrap() >= 1);
         let first = result["matches"][0]["index"].as_u64().unwrap();
-        assert!(first <= 1, "a conversation entry must win the ranking");
+        assert!(first <= 1, "a collection entry must win the ranking");
         assert!(result["matches"][0]["score"].as_f64().unwrap() > 0.0);
         // The keyword mode is honest about zero recall on a paraphrase.
         let keyword = call(
@@ -1318,8 +1312,8 @@ mod tests {
             &admitted,
             TEXT_SEARCH_TOOL,
             json!({
-                "documents": ["utility for the deletion of conversations"],
-                "query": "delete a conversation",
+                "documents": ["utility for the deletion of collections"],
+                "query": "delete a collection",
                 "mode": "keyword",
             }),
         )
@@ -1330,8 +1324,8 @@ mod tests {
             &admitted,
             TEXT_SEARCH_TOOL,
             json!({
-                "documents": ["utility for the deletion of conversations"],
-                "query": "delete a conversation",
+                "documents": ["utility for the deletion of collections"],
+                "query": "delete a collection",
             }),
         )
         .unwrap();
@@ -1349,8 +1343,8 @@ mod tests {
             TEXT_SIMILARITY_TOOL,
             json!({
                 "documents": [
-                    "delete a conversation and all of its messages",
-                    "delete a conversation with every message it holds",
+                    "delete a collection and all of its items",
+                    "delete a collection with every item it holds",
                     "upload a file to remote object storage",
                 ],
             }),
@@ -1366,8 +1360,8 @@ mod tests {
             &admitted,
             TEXT_SIMILARITY_TOOL,
             json!({
-                "left": "delete a conversation",
-                "right": "deletion of conversations",
+                "left": "delete a collection",
+                "right": "deletion of collections",
             }),
         )
         .unwrap();
@@ -1377,7 +1371,7 @@ mod tests {
             &admitted,
             TEXT_SIMILARITY_TOOL,
             json!({
-                "left": "delete a conversation",
+                "left": "delete a collection",
                 "right": "upload object storage",
             }),
         )
@@ -1560,56 +1554,56 @@ mod tests {
         let catalog = vec![
             tool("file_remove", "Remove a local file from disk"),
             tool(
-                "conversation_delete",
-                "Remove a conversation and all of its messages",
+                "subscription_delete",
+                "Remove a subscription and all of its settings",
             ),
             tool("inventory_count", "Count inventory records"),
         ];
         let index = ToolSearchIndex::build(&catalog);
 
         // BM25 only sees the exact "remove" term; the mis-typed
-        // "conversaton" carries no weight, so the shorter file tool wins on
+        // "subscripton" carries no weight, so the shorter file tool wins on
         // term frequency.
-        let raw = index.search("conversaton remove", 2);
+        let raw = index.search("subscripton remove", 2);
         assert_eq!(raw.total, 2);
         assert_eq!(names(&catalog, &raw)[0], "file_remove");
 
         // The semantic pass reads the character overlap between
-        // "conversaton" and "conversation" and promotes the intended tool,
+        // "subscripton" and "subscription" and promotes the intended tool,
         // while preserving the positive-match count and the caller's bound.
-        let reranked = index.search_reranked("conversaton remove", 2);
+        let reranked = index.search_reranked("subscripton remove", 2);
         assert_eq!(reranked.total, 2);
         assert_eq!(reranked.matches.len(), 2);
-        assert_eq!(names(&catalog, &reranked)[0], "conversation_delete");
+        assert_eq!(names(&catalog, &reranked)[0], "subscription_delete");
         assert_eq!(
-            names(&catalog, &index.search_reranked("conversaton remove", 1)),
-            vec!["conversation_delete"]
+            names(&catalog, &index.search_reranked("subscripton remove", 1)),
+            vec!["subscription_delete"]
         );
     }
 
     #[test]
     fn semantic_rerank_handles_wide_text_and_stays_deterministic() {
         let catalog = vec![
-            tool("conversation_delete", "删除一个会话以及所有消息"),
+            tool("collection_delete", "删除一个集合以及所有条目"),
             tool("file_delete", "删除一个本地文件"),
         ];
         let index = ToolSearchIndex::build(&catalog);
-        let reranked = index.search_reranked("删除会话", 1);
-        assert_eq!(names(&catalog, &reranked), vec!["conversation_delete"]);
+        let reranked = index.search_reranked("删除集合", 1);
+        assert_eq!(names(&catalog, &reranked), vec!["collection_delete"]);
 
         // Two byte-identical entries tie on both signals; declaration order
         // decides, so repeated projections are stable.
         let tied = vec![
-            tool("remove", "Remove a conversation"),
-            tool("remove", "Remove a conversation"),
+            tool("remove", "Remove a collection"),
+            tool("remove", "Remove a collection"),
         ];
         let tied_index = ToolSearchIndex::build(&tied);
         assert_eq!(
-            names(&tied, &tied_index.search_reranked("remove conversation", 1)),
+            names(&tied, &tied_index.search_reranked("remove collection", 1)),
             vec!["remove"]
         );
         assert_eq!(
-            tied_index.search_reranked("remove conversation", 1).matches[0].index,
+            tied_index.search_reranked("remove collection", 1).matches[0].index,
             0
         );
         assert!(index.search_reranked("", 2).matches.is_empty());

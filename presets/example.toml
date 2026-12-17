@@ -1,0 +1,53 @@
+# For a local echo test, set program to the path of flr-stub-backend.
+[server]
+name = "example-dispatcher"
+version = "1"
+
+[[context]]
+attribute = "scope"
+header = "x-example-scope"
+env = "EXAMPLE_SCOPE"
+
+[[service]]
+name = "items"
+callers = ["caller-a", "caller-b"]
+control = ["item_cancel"]
+
+[service.backend]
+program = "example-backend"
+protocol = "flr.stdio.v1"
+invoke = ["run", "{request}"]
+
+[[service.tools]]
+name = "item_list"
+description = "List available items."
+input_schema = { type = "object", additionalProperties = false, properties = {} }
+
+[[service.tools]]
+name = "item_inspect"
+description = "Inspect an item by ID."
+[service.tools.input_schema]
+type = "object"
+additionalProperties = false
+properties = { id = { type = "string" } }
+required = ["id"]
+
+[[service.tools]]
+name = "item_apply"
+description = "Apply a value to an item."
+effect = true
+[service.tools.input_schema]
+type = "object"
+additionalProperties = false
+properties = { id = { type = "string" }, value = { type = "string" } }
+required = ["id", "value"]
+
+[[service.tools]]
+name = "item_cancel"
+description = "Cancel an operation by ID."
+effect = true
+[service.tools.input_schema]
+type = "object"
+additionalProperties = false
+properties = { operationId = { type = "string" } }
+required = ["operationId"]

@@ -96,10 +96,8 @@ pub(crate) fn reserved_context_attribute(value: &str) -> bool {
 /// environment variable the connector reads, the loopback header it forwards,
 /// and the caller-scope attribute the backend receives.
 ///
-/// The mapping is declared once per service deployment — a preset can map
-/// its conversation, membership and dispatch ids through it — and is
-/// published inside the discovery document so the connector learns it from
-/// the service rather than carrying a compiled-in copy.
+/// Each deployment declares the mapping once. The connector reads it
+/// from the discovery document rather than carrying a compiled-in copy.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ContextField {
@@ -633,12 +631,12 @@ mod tests {
         let alpha = registration(
             "alpha",
             vec![tool("a_one", false, false), tool("a_two", true, true)],
-            &["codex", "cursor"],
+            &["caller-a", "caller-b"],
         );
-        let beta = registration("beta", vec![tool("b_one", false, true)], &["cursor"]);
+        let beta = registration("beta", vec![tool("b_one", false, true)], &["caller-b"]);
         let registry = Registry::new(vec![alpha, beta]).unwrap();
         assert_eq!(registry.catalog_names(), vec!["a_one", "a_two", "b_one"]);
-        assert_eq!(registry.callers(), vec!["codex", "cursor"]);
+        assert_eq!(registry.callers(), vec!["caller-a", "caller-b"]);
         assert_eq!(registry.effect_tools(), vec!["a_two", "b_one"]);
         assert_eq!(registry.control_tools(), vec!["a_two"]);
         assert!(registry.is_control_tool("a_two"));
@@ -648,14 +646,14 @@ mod tests {
 
     #[test]
     fn per_registration_allowlists_admit_only_their_own_callers() {
-        let alpha = registration("alpha", vec![tool("a_one", false, false)], &["codex"]);
-        let beta = registration("beta", vec![tool("b_one", false, false)], &["cursor"]);
+        let alpha = registration("alpha", vec![tool("a_one", false, false)], &["caller-a"]);
+        let beta = registration("beta", vec![tool("b_one", false, false)], &["caller-b"]);
         let registry = Registry::new(vec![alpha, beta]).unwrap();
-        assert!(registry.admits("a_one", "codex"));
-        assert!(!registry.admits("a_one", "cursor"));
-        assert!(registry.admits("b_one", "cursor"));
-        assert!(!registry.admits("b_one", "codex"));
-        assert!(!registry.admits("missing", "codex"));
+        assert!(registry.admits("a_one", "caller-a"));
+        assert!(!registry.admits("a_one", "caller-b"));
+        assert!(registry.admits("b_one", "caller-b"));
+        assert!(!registry.admits("b_one", "caller-a"));
+        assert!(!registry.admits("missing", "caller-a"));
     }
 
     #[test]
@@ -666,10 +664,10 @@ mod tests {
                 tool("ordinary", false, false),
                 tool("control_ping", true, true),
             ],
-            &["codex"],
+            &["caller-a"],
         );
         let registry = Registry::new(vec![alpha]).unwrap();
-        let admitted = caller("codex");
+        let admitted = caller("caller-a");
         let cancelled = Arc::new(AtomicBool::new(false));
         let called = registry
             .call_tool(
@@ -685,9 +683,8 @@ mod tests {
         assert_eq!(called["channel"], "control");
         assert!(!cancelled.load(Ordering::Acquire));
 
-        // A caller without a seat on this registration is refused before the
-        // handler — same admission surface as the lifted implementation.
-        let outsider = caller("cursor");
+        // A caller outside this registration's allowlist never reaches its handler.
+        let outsider = caller("caller-b");
         let refused = registry
             .call_tool(
                 McpToolCallContext {
@@ -698,13 +695,13 @@ mod tests {
                 &Map::new(),
             )
             .map(|_| ())
-            .expect_err("cursor holds no seat on alpha");
+            .expect_err("caller-b holds no seat on alpha");
         assert_eq!(refused.code, "remote_operation_not_allowed");
         assert!(!refused.retryable);
     }
 
     #[test]
-    fn closed_schemas_validate_exactly_like_the_lifted_engine() {
+    fn closed_schemas_enforce_required_fields_types_and_bounds() {
         let spec = ToolSpec::declared(
             "typed",
             None,
@@ -712,37 +709,37 @@ mod tests {
                 "type":"object",
                 "additionalProperties":false,
                 "properties":{
-                    "prompt":{"type":"string","minLength":1,"maxLength":8},
+                    "label":{"type":"string","minLength":1,"maxLength":8},
                     "mode":{"type":"string","enum":["fast","slow"]},
                     "count":{"type":"integer","minimum":1,"maximum":4},
                     "flag":{"type":"boolean"},
                     "bag":{"type":"object"},
                     "items":{"type":"array","maxItems":2}
                 },
-                "required":["prompt"]
+                "required":["label"]
             }),
             false,
             false,
         )
         .unwrap();
-        let registration = registration("alpha", vec![spec], &["codex"]);
+        let registration = registration("alpha", vec![spec], &["caller-a"]);
         let registry = Registry::new(vec![registration]).unwrap();
         let valid = |value: Value| {
             registry.validate_tool_arguments("typed", value.as_object().expect("object arguments"))
         };
         assert!(valid(
-            json!({"prompt":"hello","mode":"fast","count":2,"flag":true,"bag":{},"items":[1,2]})
+            json!({"label":"hello","mode":"fast","count":2,"flag":true,"bag":{},"items":[1,2]})
         ));
         // A missing required member, an undeclared member, a blank string, an
         // out-of-range scalar and a wrong type all fail the same closed shape.
         assert!(!valid(json!({})));
-        assert!(!valid(json!({"prompt":"hello","extra":1})));
-        assert!(!valid(json!({"prompt":"  "})));
-        assert!(!valid(json!({"prompt":"hello","count":0})));
-        assert!(!valid(json!({"prompt":"hello","count":5})));
-        assert!(!valid(json!({"prompt":"hello","mode":"other"})));
-        assert!(!valid(json!({"prompt":"hello","items":[1,2,3]})));
-        assert!(!valid(json!({"prompt":"hello","flag":"yes"})));
+        assert!(!valid(json!({"label":"hello","extra":1})));
+        assert!(!valid(json!({"label":"  "})));
+        assert!(!valid(json!({"label":"hello","count":0})));
+        assert!(!valid(json!({"label":"hello","count":5})));
+        assert!(!valid(json!({"label":"hello","mode":"other"})));
+        assert!(!valid(json!({"label":"hello","items":[1,2,3]})));
+        assert!(!valid(json!({"label":"hello","flag":"yes"})));
         assert!(!registry.validate_tool_arguments("missing", &Map::new()));
     }
 
@@ -791,9 +788,7 @@ mod tests {
 
     #[test]
     fn context_fields_validate_their_three_names() {
-        assert!(
-            ContextField::new("conversationId", "x-host-conversation", "HOST_CONVERSATION").is_ok()
-        );
+        assert!(ContextField::new("scopeId", "x-host-scope", "HOST_SCOPE").is_ok());
         assert!(ContextField::new("bad attr", "x-host-a", "HOST_A").is_err());
         assert!(ContextField::new("attr", "Not-Lower", "HOST_A").is_err());
         assert!(ContextField::new("attr", "x-host-a", "lowercase").is_err());
