@@ -8,13 +8,11 @@ use fairliny_registrar::{
 };
 use serde_json::{Map, Value, json};
 use std::{
-    env,
     path::PathBuf,
     process::ExitCode,
     sync::atomic::{AtomicUsize, Ordering},
 };
 
-const DIGEST: &str = "FIXTURE_PAYLOAD_SHA";
 struct Application(AtomicUsize);
 struct Authenticated(CallerContext);
 
@@ -68,25 +66,25 @@ fn definition() -> McpServerDefinition {
 }
 
 fn build() -> Result<EmbeddedServiceSpec<Application>> {
-    // The launcher must have passed a commitment rather than relying on the
-    // direct-developer-run exception for an absent digest.
-    anyhow::ensure!(env::var_os(DIGEST).is_some(), "fixture_digest_missing");
     let mut spec = EmbeddedServiceSpec::new(
         Application(AtomicUsize::new(0)),
         definition(),
         vec!["seat".into()],
     );
     spec.context_headers
-        .push(ContextField::new("tag", "x-fixture-tag", "FIXTURE_TAG")?);
+        .push(ContextField::new("tag", "x-fixture-tag", "CARGO_PKG_NAME")?);
     spec.effect_tools.push("apply".into());
     spec.control_tools.push("control".into());
     Ok(spec)
 }
 
-pub fn run() -> ExitCode {
-    let Some(root) = env::var_os("FIXTURE_STATE") else {
+pub fn run(args: &[String]) -> ExitCode {
+    let [home, root, args @ ..] = args else {
         return ExitCode::FAILURE;
     };
+    if home != "--home" || root.is_empty() {
+        return ExitCode::FAILURE;
+    }
     if private_state::set_state_layout(private_state::StateLayout {
         root: PathBuf::from(root),
         discovery_filename: "fixture-listener.json",
@@ -95,15 +93,28 @@ pub fn run() -> ExitCode {
     {
         return ExitCode::FAILURE;
     }
-    let args = env::args().skip(2).collect::<Vec<_>>();
-    if let [cmd, action] = args.as_slice()
+    if let [cmd, action, rest @ ..] = args
         && cmd == "service"
     {
-        let lifecycle = EmbeddedLifecycleConfig {
-            approved_digest_env: DIGEST,
-            serve_args: vec!["--embedded".into(), "service".into(), "serve".into()],
+        let approved_digest = match rest {
+            [] => None,
+            [flag, digest] if flag == "--approved-digest" => Some(digest.as_str()),
+            _ => return ExitCode::FAILURE,
         };
-        return match lifecycle.execute(action, build) {
+        let lifecycle = EmbeddedLifecycleConfig {
+            serve_args: vec![
+                "--embedded".into(),
+                "--home".into(),
+                root.clone(),
+                "service".into(),
+                "serve".into(),
+            ],
+        };
+        return match lifecycle.execute(action, approved_digest, || {
+            // A detached child must not rely on the direct-run exception.
+            anyhow::ensure!(approved_digest.is_some(), "fixture_digest_missing");
+            build()
+        }) {
             Ok(status) => {
                 println!("{status}");
                 ExitCode::SUCCESS
@@ -118,7 +129,6 @@ pub fn run() -> ExitCode {
         args,
         &connector::ConnectorOptions {
             diagnostic_prefix: "fixture-bridge",
-            caller_env_var: "FIXTURE_SEAT",
             definition: definition(),
         },
     )

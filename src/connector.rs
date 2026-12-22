@@ -16,7 +16,6 @@ use crate::{
     read_stdio_frame,
 };
 use notify::{RecursiveMode, Watcher};
-use std::env;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -39,10 +38,6 @@ const RESERVED_CONTROL_FRAMES: usize = 8;
 /// close and reads a refused caller as a connectivity fault.
 const DIAGNOSTIC_PREFIX: &str = "flr";
 
-/// The environment variable a caller may declare its provider id through,
-/// instead of `--caller`.
-const CALLER_ENV: &str = "FLR_CALLER";
-
 /// The wire contract this connector speaks: the crate's fixed revision set
 /// and frame bound as one `McpServerDefinition`, so the client checks the
 /// same predicate the serving side enforces — the two can never drift on
@@ -62,7 +57,6 @@ fn connector_definition() -> McpServerDefinition {
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum CallerRejection {
     Undeclared,
-    Conflicting,
     Unexpected,
     /// A declared provider absent from the published caller capability set.
     NotAdmitted {
@@ -71,19 +65,15 @@ enum CallerRejection {
 }
 
 impl CallerRejection {
-    fn describe(&self, supported: &[String], caller_env: &str) -> String {
+    fn describe(&self, supported: &[String]) -> String {
         let suffix = if supported.is_empty() {
             String::new()
         } else {
             format!(" (supported: {})", supported.join(", "))
         };
         match self {
-            Self::Undeclared => format!(
-                "caller provider is not declared; pass --caller <provider> or set \
-                 {caller_env}{suffix}"
-            ),
-            Self::Conflicting => {
-                format!("--caller and {caller_env} disagree; declare exactly one caller provider")
+            Self::Undeclared => {
+                format!("caller provider is not declared; pass --caller <provider>{suffix}")
             }
             Self::Unexpected => {
                 "unexpected arguments; the accepted form is --caller <provider> [--home <dir>]"
@@ -100,7 +90,6 @@ impl CallerRejection {
 /// credentials and tool/context policies; options never contain those secrets.
 pub struct ConnectorOptions<'a> {
     pub diagnostic_prefix: &'a str,
-    pub caller_env_var: &'a str,
     pub definition: McpServerDefinition,
 }
 
@@ -108,7 +97,6 @@ impl Default for ConnectorOptions<'_> {
     fn default() -> Self {
         Self {
             diagnostic_prefix: DIAGNOSTIC_PREFIX,
-            caller_env_var: CALLER_ENV,
             definition: connector_definition(),
         }
     }
@@ -133,21 +121,16 @@ where
 
 fn run(args: &[String], options: &ConnectorOptions<'_>) -> Result<(), ()> {
     let report = |reason: &str| eprintln!("{}: {reason}", options.diagnostic_prefix);
-    let caller_env = options.caller_env_var;
-    if caller_env.is_empty() || caller_env.contains(['=', '\0']) {
-        report("invalid caller environment variable");
-        return Err(());
-    }
     let (caller_args, home) = split_home(args).map_err(|rejection| {
-        report(&rejection.describe(&published_callers(), caller_env));
+        report(&rejection.describe(&published_callers()));
     })?;
     if let Some(home) = home {
         crate::private_state::set_state_root_override(home);
     }
-    let provider = match caller_provider(caller_args, env::var(caller_env).ok()) {
+    let provider = match caller_provider(caller_args) {
         Ok(provider) => provider,
         Err(rejection) => {
-            report(&rejection.describe(&published_callers(), caller_env));
+            report(&rejection.describe(&published_callers()));
             return Err(());
         }
     };
@@ -159,7 +142,7 @@ fn run(args: &[String], options: &ConnectorOptions<'_>) -> Result<(), ()> {
             // Membership is the published capability set, not a list compiled
             // into this binary. A provider without a seat is refused before
             // any frame reaches the loopback service.
-            report(&CallerRejection::NotAdmitted { provider }.describe(&supported, caller_env));
+            report(&CallerRejection::NotAdmitted { provider }.describe(&supported));
             return Err(());
         }
         Err(error) => {
@@ -849,60 +832,44 @@ fn initialize_protocol_revision(message: &McpMessage) -> Option<&str> {
     }
 }
 
-/// Separate the optional `--home <dir>` pair from the caller arguments, so
-/// the connector may serve a state root other than the environment's.
-fn split_home(args: &[String]) -> Result<(Vec<String>, Option<PathBuf>), CallerRejection> {
-    let mut caller_args = Vec::with_capacity(args.len());
+/// Install the selected home before looking up callers for diagnostics.
+fn split_home(args: &[String]) -> Result<(&[String], Option<PathBuf>), CallerRejection> {
+    let mut caller_args = &args[..0];
     let mut home = None;
-    let mut index = 0;
-    while index < args.len() {
-        match args[index].as_str() {
-            "--home" => {
-                if home.is_some() || index + 1 >= args.len() {
-                    return Err(CallerRejection::Unexpected);
-                }
-                home = Some(PathBuf::from(&args[index + 1]));
-                index += 2;
+    for pair in args.chunks(2) {
+        match pair {
+            [flag, path]
+                if flag == "--home"
+                    && home.is_none()
+                    && !path.trim().is_empty()
+                    && !path.starts_with("--") =>
+            {
+                home = Some(path.into())
             }
-            _ => {
-                caller_args.push(args[index].clone());
-                index += 1;
+            [flag, provider]
+                if flag == "--caller" && caller_args.is_empty() && !provider.starts_with("--") =>
+            {
+                caller_args = pair
             }
+            _ => return Err(CallerRejection::Unexpected),
         }
     }
     Ok((caller_args, home))
 }
 
-/// Resolve the declared caller from the command line or the environment.
-///
-/// Only the declaration is resolved here: exactly one source, non-empty, no
-/// conflicting pair. Whether the declared caller is admitted is decided later
-/// against the published capability set, so this binary never carries a list
-/// of its own that could drift from the service that mints the seats.
-fn caller_provider(
-    args: impl IntoIterator<Item = String>,
-    environment: Option<String>,
-) -> Result<String, CallerRejection> {
-    let args = args.into_iter().collect::<Vec<_>>();
-    let argument = match args.as_slice() {
-        [] => None,
-        [flag, provider] if flag == "--caller" => Some(provider.as_str()),
-        _ => return Err(CallerRejection::Unexpected),
-    };
-    // A blank declaration declares nothing, so it reports as undeclared
-    // rather than as an unknown provider name.
-    let environment = environment
-        .as_deref()
-        .filter(|value| !value.trim().is_empty());
-    if argument.is_some() && environment.is_some() && argument != environment {
-        return Err(CallerRejection::Conflicting);
+/// Discovery still decides whether the declared caller has a seat.
+fn caller_provider(args: &[String]) -> Result<String, CallerRejection> {
+    match args {
+        [] => Err(CallerRejection::Undeclared),
+        [flag, provider] if flag == "--caller" && !provider.starts_with("--") => {
+            let provider = provider.trim();
+            if provider.is_empty() {
+                return Err(CallerRejection::Undeclared);
+            }
+            Ok(provider.to_owned())
+        }
+        _ => Err(CallerRejection::Unexpected),
     }
-    let provider = argument
-        .or(environment)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .ok_or(CallerRejection::Undeclared)?;
-    Ok(provider.to_owned())
 }
 
 #[cfg(test)]
@@ -921,26 +888,22 @@ mod tests {
     #[test]
     fn caller_identity_is_exact_and_non_ambiguous() {
         assert_eq!(
-            caller_provider(args(&["--caller", "cursor"]), None).unwrap(),
+            caller_provider(&args(&["--caller", "cursor"])).unwrap(),
             "cursor"
         );
         assert_eq!(
-            caller_provider(std::iter::empty(), Some("codex".into())).unwrap(),
-            "codex"
+            caller_provider(&args(&["--caller", "cursor", "--caller", "codex"])).unwrap_err(),
+            CallerRejection::Unexpected
         );
         assert_eq!(
-            caller_provider(args(&["--caller", "cursor"]), Some("codex".into())).unwrap_err(),
-            CallerRejection::Conflicting
-        );
-        assert_eq!(
-            caller_provider(args(&["--caller", "claude-code"]), None).unwrap(),
+            caller_provider(&args(&["--caller", "claude-code"])).unwrap(),
             "claude-code"
         );
         // Membership is not decided here: a declared name this build does not
         // recognise is refused against the published capability set instead,
         // so the two causes stay distinguishable.
         assert_eq!(
-            caller_provider(args(&["--caller", "other"]), None).unwrap(),
+            caller_provider(&args(&["--caller", "other"])).unwrap(),
             "other"
         );
     }
@@ -948,26 +911,26 @@ mod tests {
     #[test]
     fn refused_callers_carry_an_actionable_diagnostic() {
         assert_eq!(
-            caller_provider(std::iter::empty(), None).unwrap_err(),
+            caller_provider(&[]).unwrap_err(),
             CallerRejection::Undeclared
         );
         assert_eq!(
-            caller_provider(std::iter::empty(), Some("   ".into())).unwrap_err(),
+            caller_provider(&args(&["--caller", "   "])).unwrap_err(),
             CallerRejection::Undeclared
         );
         assert_eq!(
-            caller_provider(args(&["--caller"]), None).unwrap_err(),
+            caller_provider(&args(&["--caller"])).unwrap_err(),
             CallerRejection::Unexpected
         );
         assert_eq!(
-            caller_provider(args(&["--caller", "cursor", "extra"]), None).unwrap_err(),
+            caller_provider(&args(&["--caller", "cursor", "extra"])).unwrap_err(),
             CallerRejection::Unexpected
         );
 
         let supported = vec!["codex".to_owned(), "cursor".to_owned()];
-        let undeclared = CallerRejection::Undeclared.describe(&supported, CALLER_ENV);
+        let undeclared = CallerRejection::Undeclared.describe(&supported);
         assert!(undeclared.contains("is not declared"), "{undeclared}");
-        assert!(undeclared.contains("FLR_CALLER"), "{undeclared}");
+        assert!(undeclared.contains("--caller"), "{undeclared}");
         assert!(
             undeclared.contains("(supported: codex, cursor)"),
             "{undeclared}"
@@ -976,7 +939,7 @@ mod tests {
         let unsupported = CallerRejection::NotAdmitted {
             provider: "grok".to_owned(),
         }
-        .describe(&supported, CALLER_ENV);
+        .describe(&supported);
         assert!(
             unsupported.contains("'grok' is not an admitted caller"),
             "{unsupported}"
@@ -986,7 +949,7 @@ mod tests {
         let unknown = CallerRejection::NotAdmitted {
             provider: "claude".to_owned(),
         }
-        .describe(&supported, CALLER_ENV);
+        .describe(&supported);
         assert!(
             unknown.contains("'claude' is not an admitted caller"),
             "{unknown}"
@@ -994,18 +957,13 @@ mod tests {
 
         // A refusal must stay useful when the service is not running and the
         // capability set is therefore unknown.
-        let bare = CallerRejection::Undeclared.describe(&[], CALLER_ENV);
+        let bare = CallerRejection::Undeclared.describe(&[]);
         assert!(bare.contains("is not declared"), "{bare}");
         assert!(!bare.contains("supported"), "{bare}");
 
         assert!(
-            CallerRejection::Conflicting
-                .describe(&supported, CALLER_ENV)
-                .contains("declare exactly one caller provider")
-        );
-        assert!(
             CallerRejection::Unexpected
-                .describe(&supported, CALLER_ENV)
+                .describe(&supported)
                 .contains("--caller <provider>")
         );
     }
@@ -1035,16 +993,18 @@ mod tests {
 
     #[test]
     fn home_flag_splits_from_caller_arguments() {
-        let (caller_args, home) =
-            split_home(&args(&["--caller", "codex", "--home", "/tmp/fixture-home"])).unwrap();
+        let flags = args(&["--caller", "codex", "--home", "/tmp/fixture-home"]);
+        let (caller_args, home) = split_home(&flags).unwrap();
         assert_eq!(caller_args, args(&["--caller", "codex"]));
         assert_eq!(
             home.as_deref(),
             Some(std::path::Path::new("/tmp/fixture-home"))
         );
-        let (caller_args, home) = split_home(&args(&[])).unwrap();
+        let (caller_args, home) = split_home(&[]).unwrap();
         assert!(caller_args.is_empty() && home.is_none());
         assert!(split_home(&args(&["--home"])).is_err());
+        assert!(split_home(&args(&["--home", ""])).is_err());
+        assert!(split_home(&args(&["--caller", "--home", "/a", "codex"])).is_err());
         assert!(split_home(&args(&["--home", "/a", "--home", "/b"])).is_err());
     }
 

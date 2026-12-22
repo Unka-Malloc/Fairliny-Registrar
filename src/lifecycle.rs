@@ -23,14 +23,6 @@ use std::{
     time::Duration,
 };
 
-/// The digest the launcher approved for the bytes it started.
-///
-/// The host lifecycle measures the installed generation's executable and
-/// hands that digest to the program it starts. A serving process that finds
-/// a different digest on itself refuses to serve: the payload that comes up
-/// is the byte-identical one the operator approved, or it is nothing.
-const APPROVED_DIGEST_ENV: &str = "FLR_APPROVED_DIGEST";
-
 /// The largest executable this process will read to measure itself.
 const MAX_PAYLOAD_BYTES: u64 = 512 * 1024 * 1024;
 
@@ -72,21 +64,11 @@ fn consent_holds(measured: &str, approved: Option<&str>) -> Result<()> {
     }
 }
 
-fn approved_payload(key: &str) -> Result<Option<String>> {
-    match env::var(key) {
-        Err(env::VarError::NotPresent) => Ok(None),
-        Ok(value) if !value.is_empty() => Ok(Some(value)),
-        _ => Err(anyhow!("mcp_payload_not_approved")),
-    }
-}
-
-fn check_approved_payload(key: &str) -> Result<()> {
-    let Some(approved) = approved_payload(key)? else {
-        return Ok(());
-    };
+fn measured_payload(approved_digest: Option<&str>) -> Result<String> {
     let executable = env::current_exe().map_err(|_| anyhow!("mcp_binary_unavailable"))?;
     let measured = digest_file(&executable)?;
-    consent_holds(&measured, Some(&approved))
+    consent_holds(&measured, approved_digest)?;
+    Ok(measured)
 }
 
 fn current() -> Option<transport::DiscoveryDocument> {
@@ -1167,12 +1149,12 @@ fn serve_args(config: &Path) -> Result<Vec<String>> {
     Ok(args)
 }
 
-fn start(config: &Path) -> Result<LifecycleStatus> {
-    start_with(None, || serve_args(config))
+fn start(config: &Path, approved_digest: Option<&str>) -> Result<LifecycleStatus> {
+    start_with(approved_digest, || serve_args(config))
 }
 
 fn start_with(
-    approved_env: Option<&str>,
+    approved_digest: Option<&str>,
     args: impl FnOnce() -> Result<Vec<String>>,
 ) -> Result<LifecycleStatus> {
     let state = status();
@@ -1214,15 +1196,11 @@ fn start_with(
     // attempt — the foreign probe above already surfaces it in every
     // document state.
     let executable = env::current_exe().map_err(|_| anyhow!("mcp_binary_unavailable"))?;
-    let args = args()?;
+    let mut args = args()?;
     let mut command = Command::new(&executable);
-    if let Some(key) = approved_env {
-        let measured = digest_file(&executable)?;
-        consent_holds(&measured, approved_payload(key)?.as_deref())?;
-        command.env(key, measured);
+    if let Some(digest) = approved_digest {
+        args.extend(["--approved-digest".into(), digest.to_owned()]);
     }
-    // The standalone command inherits the external launcher's approval
-    // unchanged. An embedded launcher additionally pins the bytes it spawns.
     let mut child = command
         .args(args)
         .stdin(Stdio::null())
@@ -1767,7 +1745,13 @@ fn stop() -> Result<LifecycleStatus> {
 /// before serving — the process that answers callers is the approved
 /// payload, or it does not come up at all.
 pub fn serve(config: &Path) -> Result<Value> {
-    serve_with(APPROVED_DIGEST_ENV, || {
+    serve_with_approval(config, None)
+}
+
+/// A supervised launch supplies the trusted launcher's digest, never a
+/// field from the registration file. Direct developer runs may omit it.
+pub fn serve_with_approval(config: &Path, approved_digest: Option<&str>) -> Result<Value> {
+    serve_with(approved_digest, || {
         let (app, definition, context) = config::load_dispatcher(config)?;
         Ok(EmbeddedServiceSpec::from_dispatcher(
             app, definition, context,
@@ -1777,13 +1761,15 @@ pub fn serve(config: &Path) -> Result<Value> {
 }
 
 fn serve_with<A: McpApplication + 'static>(
-    approved_env: &str,
+    approved_digest: Option<&str>,
     build: impl FnOnce() -> Result<EmbeddedServiceSpec<A>>,
 ) -> Result<LifecycleStatus>
 where
     A::CallerContext: From<CallerContext>,
 {
-    check_approved_payload(approved_env)?;
+    if approved_digest.is_some() {
+        measured_payload(approved_digest)?;
+    }
     // Loading the registrations happens before the lease so a malformed file
     // fails fast instead of claiming the service slot.
     let spec = build()?;
@@ -1818,43 +1804,46 @@ fn stop_for_reload() -> Result<()> {
 /// service. `serve_args` is literal argv (never a shell command); the host
 /// must select the same private state root in launcher, child and connector.
 pub struct EmbeddedLifecycleConfig {
-    pub approved_digest_env: &'static str,
     pub serve_args: Vec<String>,
 }
 
 impl EmbeddedLifecycleConfig {
     /// Execute `start`, `stop`, `status`, `reload` or foreground `serve`.
     /// Only `serve` calls `build`, after verifying the executable digest.
+    /// Parse the appended `--approved-digest` in the child and pass it back
+    /// as `approved_digest`. Never store the approval in `serve_args`.
     /// Successful results contain `ok`, `status`, `endpoint` (null if not
     /// running), and `handoff` when a stop observed an unverified successor.
     pub fn execute<A: McpApplication + 'static>(
         &self,
         action: &str,
+        approved_digest: Option<&str>,
         build: impl FnOnce() -> Result<EmbeddedServiceSpec<A>>,
     ) -> Result<Value>
     where
         A::CallerContext: From<CallerContext>,
     {
-        if self.approved_digest_env.is_empty()
-            || self.approved_digest_env.contains(['\0', '='])
-            || self.serve_args.is_empty()
+        if self.serve_args.is_empty()
+            || self
+                .serve_args
+                .iter()
+                .any(|arg| arg == "--approved-digest" || arg.starts_with("--approved-digest="))
         {
             return Err(anyhow!("mcp_lifecycle_invalid"));
         }
-        let start = || {
-            start_with(Some(self.approved_digest_env), || {
-                Ok(self.serve_args.clone())
-            })
-        };
         let state = match action {
-            "start" => start()?,
-            "stop" => stop()?,
-            "reload" => {
-                stop_for_reload()?;
-                start()?
+            "start" | "reload" => {
+                // Pin even an unsupervised host's child. A failed approval
+                // must not stop an existing generation during reload.
+                let measured = measured_payload(approved_digest)?;
+                if action == "reload" {
+                    stop_for_reload()?;
+                }
+                start_with(Some(&measured), || Ok(self.serve_args.clone()))?
             }
-            "status" => status(),
-            "serve" => serve_with(self.approved_digest_env, build)?,
+            "stop" if approved_digest.is_none() => stop()?,
+            "status" if approved_digest.is_none() => status(),
+            "serve" => serve_with(approved_digest, build)?,
             _ => return Err(anyhow!("mcp_lifecycle_invalid")),
         };
         Ok(state.json(true))
@@ -1865,19 +1854,27 @@ impl EmbeddedLifecycleConfig {
 /// registration file; `stop` and `status` resolve the running generation
 /// from published discovery alone.
 pub fn execute(action: &str, config: Option<&Path>) -> Result<Value> {
+    execute_with_approval(action, config, None)
+}
+
+/// Verify a launch approval before any reload or spawn, then require the
+/// detached serving child to measure itself against the same digest.
+pub fn execute_with_approval(
+    action: &str,
+    config: Option<&Path>,
+    approved_digest: Option<&str>,
+) -> Result<Value> {
     match (action, config) {
-        ("start", Some(config)) => start(config),
-        ("stop", _) => stop(),
-        ("status", _) => Ok(status()),
-        ("reload", Some(config)) => {
-            stop_for_reload()?;
-            // A stop that ended on the handoff to a holder nothing can
-            // verify — an anonymous lease hold with no published
-            // document and no declaring record — leaves the slot
-            // occupied by an unverifiable peer: a spawned child could
-            // never claim it, so the reload reports the verdict now
-            // instead of waiting on a publication that may never come.
-            start(config)
+        ("stop", _) if approved_digest.is_none() => stop(),
+        ("status", _) if approved_digest.is_none() => Ok(status()),
+        ("start" | "reload", Some(config)) => {
+            if approved_digest.is_some() {
+                measured_payload(approved_digest)?;
+            }
+            if action == "reload" {
+                stop_for_reload()?;
+            }
+            start(config, approved_digest)
         }
         ("start" | "reload", None) => Err(anyhow!("flr_config_required")),
         _ => Err(anyhow!("mcp_lifecycle_invalid")),
@@ -4550,7 +4547,7 @@ mod tests {
         // after a spawned child dies on the same marker.
         let config = root.join("services.toml");
         fs::write(&config, b"").expect("config");
-        let outcome = thread::spawn(move || start(&config));
+        let outcome = thread::spawn(move || start(&config, None));
         for _ in 0..200 {
             if outcome.is_finished() {
                 break;
@@ -4657,7 +4654,7 @@ mod tests {
             error.starts_with("flr_service_evidence_unavailable"),
             "stop surfaces the failed evidence read, got: {error}"
         );
-        let error = start(Path::new("services.toml"))
+        let error = start(Path::new("services.toml"), None)
             .expect_err("start cannot spawn on evidence nobody read")
             .to_string();
         assert!(
@@ -4692,7 +4689,7 @@ mod tests {
 
         let config = root.join("services.toml");
         fs::write(&config, b"").expect("config");
-        let outcome = thread::spawn(move || start(&config));
+        let outcome = thread::spawn(move || start(&config, None));
         for _ in 0..200 {
             if outcome.is_finished() {
                 break;
@@ -4738,7 +4735,7 @@ mod tests {
 
         let config = root.join("services.toml");
         fs::write(&config, b"").expect("config");
-        let error = start(&config)
+        let error = start(&config, None)
             .expect_err("the freed slot's replacement attempt fails its own way")
             .to_string();
         assert_eq!(
@@ -4780,7 +4777,7 @@ mod tests {
 
         let config = root.join("services.toml");
         fs::write(&config, b"").expect("config");
-        let outcome = thread::spawn(move || start(&config));
+        let outcome = thread::spawn(move || start(&config, None));
         for _ in 0..200 {
             if accepts.load(Ordering::SeqCst) >= 2 {
                 break;
@@ -4830,7 +4827,7 @@ mod tests {
 
         let config = root.join("services.toml");
         fs::write(&config, b"").expect("config");
-        let outcome = thread::spawn(move || start(&config));
+        let outcome = thread::spawn(move || start(&config, None));
         for _ in 0..200 {
             if outcome.is_finished() {
                 break;
@@ -4943,7 +4940,7 @@ mod tests {
         // `start` answers the same failure before any child is spawned.
         let config = root.join("services.toml");
         fs::write(&config, b"").expect("config");
-        let error = start(&config)
+        let error = start(&config, None)
             .expect_err("start cannot wait on a malformed record")
             .to_string();
         assert!(
@@ -5090,7 +5087,7 @@ mod tests {
         // child could only die on the held lease to the same answer.
         let config = root.join("services.toml");
         fs::write(&config, b"").expect("config");
-        let error = start(&config)
+        let error = start(&config, None)
             .expect_err("start cannot spawn past unreadable evidence")
             .to_string();
         assert!(

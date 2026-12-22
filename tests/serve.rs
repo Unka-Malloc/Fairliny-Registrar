@@ -31,24 +31,10 @@ struct Fixture {
 }
 
 fn service_block(name: &str, callers: &str, control: &str, tools: &str) -> String {
-    format!(
-        r#"[[service]]
-name = "{name}"
-callers = [{callers}]
-{control}
-[service.backend]
-program = "{STUB}"
-args = []
-protocol = "flr.stdio.v1"
-invoke = ["echo", "{{request}}"]
-{tools}
-"#
-    )
+    marked_service_block(name, callers, control, name, tools)
 }
 
-/// A service block whose backend children carry a distinctive
-/// `FLR_STUB_MARKER`, so a reply can prove which registration's backend
-/// process actually answered it.
+/// The marker identifies which registration's backend answered.
 fn marked_service_block(
     name: &str,
     callers: &str,
@@ -63,11 +49,11 @@ callers = [{callers}]
 {control}
 [service.backend]
 program = "{STUB}"
-args = []
+args = ["--stub-dir", "{{stub-dir}}", "--marker", "{marker}"]
 protocol = "flr.stdio.v1"
 invoke = ["echo", "{{request}}"]
 [service.backend.env]
-FLR_STUB_MARKER = "{marker}"
+CARGO_PKG_VERSION = "overridden"
 {tools}
 "#
     )
@@ -125,7 +111,7 @@ version = "0.1.0"
 [[context]]
 attribute = "conversationId"
 header = "x-fixture-conversation"
-env = "FIXTURE_CONVERSATION"
+env = "CARGO_PKG_NAME"
 
 {alpha}
 {beta}
@@ -145,7 +131,11 @@ env = "FIXTURE_CONVERSATION"
             )
         });
         let config = root.join("services.toml");
-        fs::write(&config, text).unwrap();
+        fs::write(
+            &config,
+            text.replace("{stub-dir}", stub_dir.to_str().unwrap()),
+        )
+        .unwrap();
         Self {
             root,
             home,
@@ -157,9 +147,8 @@ env = "FIXTURE_CONVERSATION"
     fn service(&self, args: &[&str]) -> std::process::Output {
         Command::new(FLR)
             .args(args)
-            .env("FLR_HOME", &self.home)
-            .env("FLR_STUB_DIR", &self.stub_dir)
-            .env("FLR_STUB_MARKER", "env-alive")
+            .arg("--home")
+            .arg(&self.home)
             .output()
             .unwrap()
     }
@@ -181,8 +170,8 @@ env = "FIXTURE_CONVERSATION"
     fn connector(&self, caller: &str) -> Child {
         Command::new(FLR)
             .args(["connector", "--caller", caller])
-            .env("FLR_HOME", &self.home)
-            .env("FIXTURE_CONVERSATION", "conversation:one")
+            .arg("--home")
+            .arg(&self.home)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -194,16 +183,15 @@ env = "FIXTURE_CONVERSATION"
 impl Drop for Fixture {
     fn drop(&mut self) {
         let mut command = if self.home.join("fixture-listener.json").exists() {
-            self.embedded()
+            let mut command = self.embedded();
+            command.args(["service", "stop"]);
+            command
         } else {
-            Command::new(FLR)
+            let mut command = Command::new(FLR);
+            command.args(["service", "stop", "--home"]).arg(&self.home);
+            command
         };
-        let _ = command
-            .args(["service", "stop"])
-            .env("FLR_HOME", &self.home)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        let _ = command.stdout(Stdio::null()).stderr(Stdio::null()).status();
         let _ = fs::remove_dir_all(&self.root);
     }
 }
@@ -238,11 +226,7 @@ fn wait_for(path: &Path, what: &str) {
 impl Fixture {
     fn embedded(&self) -> Command {
         let mut command = Command::new(STUB);
-        command
-            .arg("--embedded")
-            .env("FIXTURE_STATE", &self.home)
-            .env_remove("FIXTURE_PAYLOAD_SHA")
-            .env_remove("FIXTURE_SEAT");
+        command.args(["--embedded", "--home"]).arg(&self.home);
         command
     }
 
@@ -258,6 +242,74 @@ impl Fixture {
 }
 
 #[test]
+fn standalone_approval_is_checked_before_serve_start_and_reload() {
+    use sha2::{Digest, Sha256};
+    let fixture = Fixture::new();
+    let config = fixture.config.to_str().unwrap();
+    let digest = format!("sha256:{:x}", Sha256::digest(fs::read(FLR).unwrap()));
+    let wrong = format!("sha256:{}", "0".repeat(64));
+    for args in [
+        vec!["serve", "--config", config, "--approved-digest", &wrong],
+        vec![
+            "service",
+            "start",
+            "--config",
+            config,
+            "--approved-digest",
+            &wrong,
+        ],
+    ] {
+        let refused = fixture.service(&args);
+        assert!(!refused.status.success());
+        assert!(String::from_utf8_lossy(&refused.stderr).contains("mcp_payload_not_approved"));
+        assert!(!fixture.home.join("discovery.json").exists());
+    }
+    for args in [
+        vec!["serve", "--config", config, "--approved-digest"],
+        vec!["serve", "--config", config, "--approved-digest", ""],
+        vec![
+            "serve",
+            "--config",
+            config,
+            "--approved-digest",
+            &digest,
+            "--approved-digest",
+            &wrong,
+        ],
+        vec!["service", "stop", "--approved-digest", &digest],
+    ] {
+        assert!(!fixture.service(&args).status.success());
+    }
+    let started = fixture.service(&[
+        "service",
+        "start",
+        "--config",
+        config,
+        "--approved-digest",
+        &digest,
+    ]);
+    assert!(
+        started.status.success(),
+        "{}",
+        String::from_utf8_lossy(&started.stderr)
+    );
+    let discovery = fixture.home.join("discovery.json");
+    let before = fs::read(&discovery).unwrap();
+    let refused = fixture.service(&[
+        "service",
+        "reload",
+        "--config",
+        config,
+        "--approved-digest",
+        &wrong,
+    ]);
+    assert!(!refused.status.success());
+    assert!(fs::read(discovery).unwrap() == before);
+    assert_eq!(fixture.lifecycle("status")["state"], "running");
+    assert_eq!(fixture.lifecycle("stop")["state"], "stopped");
+}
+
+#[test]
 fn embedded_lifecycle_uses_the_selected_approval_and_proven_endpoint() {
     let fixture = Fixture::new();
     let stopped = json!({"ok":true,"status":"stopped","endpoint":null});
@@ -267,7 +319,7 @@ fn embedded_lifecycle_uses_the_selected_approval_and_proven_endpoint() {
         let refused = fixture
             .embedded()
             .args(["service", action])
-            .env("FIXTURE_PAYLOAD_SHA", "not-the-approved-digest")
+            .args(["--approved-digest", "not-the-approved-digest"])
             .output()
             .unwrap();
         assert!(!refused.status.success());
@@ -290,6 +342,13 @@ fn embedded_lifecycle_uses_the_selected_approval_and_proven_endpoint() {
     );
     assert_eq!(fixture.embedded_status("status"), started);
     assert_eq!(fixture.embedded_status("start"), started);
+    let refused = fixture
+        .embedded()
+        .args(["service", "reload", "--approved-digest", "wrong"])
+        .output()
+        .unwrap();
+    assert!(!refused.status.success());
+    assert_eq!(fixture.embedded_status("status"), started);
     assert_eq!(fixture.embedded_status("stop"), stopped);
     assert_eq!(fixture.embedded_status("status"), stopped);
     assert!(!fixture.home.join("fixture-listener.json").exists());
@@ -299,20 +358,15 @@ fn embedded_lifecycle_uses_the_selected_approval_and_proven_endpoint() {
 fn embedded_connector_uses_host_options_context_and_never_replays_a_lost_effect() {
     let fixture = Fixture::new();
     fixture.embedded_status("start");
-    let absent = fixture
-        .embedded()
-        .env("FLR_CALLER", "seat")
-        .output()
-        .unwrap();
+    let absent = fixture.embedded().output().unwrap();
     assert!(!absent.status.success());
     assert!(absent.stdout.is_empty());
     let diagnostic = String::from_utf8(absent.stderr).unwrap();
     assert!(diagnostic.starts_with("fixture-bridge: "));
-    assert!(diagnostic.contains("FIXTURE_SEAT"));
+    assert!(diagnostic.contains("--caller"));
     let mut child = fixture
         .embedded()
-        .env("FIXTURE_SEAT", "seat")
-        .env("FIXTURE_TAG", "blue")
+        .args(["--caller", "seat"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -334,7 +388,7 @@ fn embedded_connector_uses_host_options_context_and_never_replays_a_lost_effect(
     let observed = exchange(&mut input, &mut output, call(3, "control"));
     assert_eq!(
         observed["result"]["structuredContent"],
-        json!({"count":1,"authenticated":true,"id":"seat","attrs":{"tag":"blue"}})
+        json!({"count":1,"authenticated":true,"id":"seat","attrs":{"tag":env!("CARGO_PKG_NAME")}})
     );
     drop(input);
     assert!(child.wait().unwrap().success());
@@ -437,12 +491,14 @@ fn union_catalog_per_caller_admission_and_caller_scope() {
     assert_eq!(request["name"], "fixture_echo");
     assert_eq!(request["arguments"]["text"], "hi");
     assert_eq!(request["caller"]["providerId"], "fixture");
-    assert_eq!(request["caller"]["conversationId"], "conversation:one");
+    assert_eq!(request["caller"]["conversationId"], env!("CARGO_PKG_NAME"));
     assert!(
         request["caller"].get("authenticated").is_none(),
         "the authenticated verdict never crosses the backend boundary"
     );
-    assert_eq!(called["result"]["structuredContent"]["marker"], "env-alive");
+    assert_eq!(called["result"]["structuredContent"]["marker"], "alpha");
+    assert_eq!(called["result"]["structuredContent"]["inherited"], true);
+    assert_eq!(called["result"]["structuredContent"]["overridden"], true);
 
     // Per-registration admission: 'fixture' holds a seat but not on beta.
     let refused = exchange(
@@ -640,8 +696,8 @@ fn stale_discovery_after_an_owned_service_crash_marks_outcomes_and_stops() {
     let fixture = Fixture::new();
     let mut service = Command::new(FLR)
         .args(["serve", "--config", fixture.config.to_str().unwrap()])
-        .env("FLR_HOME", &fixture.home)
-        .env("FLR_STUB_DIR", &fixture.stub_dir)
+        .arg("--home")
+        .arg(&fixture.home)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -986,7 +1042,8 @@ fn an_unadmitted_caller_is_refused_before_any_frame() {
     assert_eq!(fixture.lifecycle("start")["state"], "running");
     let output = Command::new(FLR)
         .args(["connector", "--caller", "outsider"])
-        .env("FLR_HOME", &fixture.home)
+        .arg("--home")
+        .arg(&fixture.home)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())

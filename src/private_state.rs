@@ -2,7 +2,7 @@
 //!
 //! The state root resolves once per process: an explicit override installed by
 //! the embedding host (`--home` / [`set_state_root_override`]), then the
-//! `FLR_HOME` environment variable, then the platform user-data directory.
+//! platform user-data directory.
 //! All custody primitives — owner-only directories, link rejection, bounded
 //! reads, atomic publishes — are the lifted contract unchanged.
 
@@ -13,10 +13,6 @@ use std::{
     path::{Path, PathBuf},
     sync::RwLock,
 };
-
-/// The environment variable naming the state root when no explicit override
-/// is installed.
-pub const STATE_ROOT_ENV: &str = "FLR_HOME";
 
 const DEFAULT_DISCOVERY_FILENAME: &str = "discovery.json";
 
@@ -108,7 +104,7 @@ pub(crate) fn clear_state_root_override() {
 }
 
 /// Test-only fault injection: while denied, the state root refuses to
-/// resolve as though no override, environment, or platform directory
+/// resolve as though no override or platform directory
 /// named one — the resolution-failure evidence paths exercise it.
 #[cfg(test)]
 static STATE_ROOT_RESOLUTION_DENIED: std::sync::atomic::AtomicBool =
@@ -139,57 +135,30 @@ fn resolved_state_root() -> Result<PathBuf> {
         return Err(anyhow!("mcp_state_unavailable"));
     }
     if let Some(override_path) = state_root_override() {
+        if override_path.as_os_str().is_empty() {
+            return Err(anyhow!("mcp_state_unavailable"));
+        }
         return Ok(override_path);
     }
-    if let Some(path) = env::var_os(STATE_ROOT_ENV)
-        .and_then(|value| value.into_string().ok())
-        .map(|value| value.trim().to_owned())
-        .filter(|value| !value.is_empty())
-    {
-        return Ok(PathBuf::from(path));
+    platform_default_root(|name| env::var_os(name).map(PathBuf::from))
+        .ok_or_else(|| anyhow!("mcp_state_unavailable"))
+}
+
+fn platform_default_root(lookup: impl Fn(&str) -> Option<PathBuf>) -> Option<PathBuf> {
+    let absolute = |name: &str| lookup(name).filter(|path| path.is_absolute());
+    if cfg!(target_os = "macos") {
+        absolute("HOME").map(|home| home.join("Library/Application Support/flr"))
+    } else if cfg!(windows) {
+        absolute("APPDATA")
+            .or_else(|| absolute("LOCALAPPDATA"))
+            .map(|root| root.join("flr"))
+    } else if cfg!(unix) {
+        absolute("XDG_DATA_HOME")
+            .map(|root| root.join("flr"))
+            .or_else(|| absolute("HOME").map(|home| home.join(".local/share/flr")))
+    } else {
+        None
     }
-    platform_default_state_root()
-}
-
-/// The platform user-data directory for the dispatcher when neither an
-/// override nor `FLR_HOME` names one.
-fn platform_default_state_root() -> Result<PathBuf> {
-    platform_default_root().ok_or_else(|| anyhow!("mcp_state_unavailable"))
-}
-
-#[cfg(target_os = "macos")]
-fn platform_default_root() -> Option<PathBuf> {
-    env::var_os("HOME").map(|home| {
-        PathBuf::from(home)
-            .join("Library")
-            .join("Application Support")
-            .join("flr")
-    })
-}
-
-#[cfg(target_os = "windows")]
-fn platform_default_root() -> Option<PathBuf> {
-    ["APPDATA", "LOCALAPPDATA"]
-        .iter()
-        .copied()
-        .find_map(env::var_os)
-        .map(|root| PathBuf::from(root).join("flr"))
-}
-
-#[cfg(all(unix, not(target_os = "macos")))]
-fn platform_default_root() -> Option<PathBuf> {
-    if let Some(xdg) = env::var_os("XDG_DATA_HOME") {
-        let xdg = PathBuf::from(xdg);
-        if xdg.is_absolute() {
-            return Some(xdg.join("flr"));
-        }
-    }
-    env::var_os("HOME").map(|home| PathBuf::from(home).join(".local").join("share").join("flr"))
-}
-
-#[cfg(not(any(unix, target_os = "windows")))]
-fn platform_default_root() -> Option<PathBuf> {
-    None
 }
 
 /// The writer path: the resolved state root, canonicalized when it already
@@ -350,6 +319,19 @@ pub fn atomic_write_private_text_bounded(path: &Path, text: &str, limit: usize) 
         let _ = fs::remove_file(temporary);
     }
     result
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn platform_roots_must_be_absolute() {
+    for base in ["", ".", "relative"] {
+        assert!(platform_default_root(|_| Some(base.into())).is_none());
+    }
+    assert!(
+        platform_default_root(|_| Some(env::temp_dir()))
+            .unwrap()
+            .is_absolute()
+    );
 }
 
 #[cfg(all(test, unix))]

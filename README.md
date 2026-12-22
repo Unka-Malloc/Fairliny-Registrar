@@ -17,7 +17,14 @@ flr connector --caller caller-a           # stdio bridge for an admitted caller
 ```
 
 The service and connector must use the same state directory. To override
-the default, set `FLR_HOME` or pass `--home` to each command.
+the default, pass `--home` to each command. The connector requires an
+explicit `--caller`; discovery still decides whether the caller is admitted.
+
+A trusted launcher passes `--approved-digest sha256:<lowercase hex>` to
+`serve`, `service start` or `service reload`. The running executable measures
+itself before serving. Detached launches forward the approval to the child;
+a mismatch refuses reload before stopping the existing service. The approval
+is not a `services.toml` setting. Direct developer launches may omit it.
 
 The [integration guide](docs/integration-modes.md) covers the Rust SDK,
 `services.toml`, and service presets.
@@ -75,7 +82,7 @@ The [integration guide](docs/integration-modes.md) covers the Rust SDK,
 - HTTP binds numeric loopback only (`127.0.0.1`, random port); exact `Host`
   check, `Origin` must be absent, bounded headers/connections/sessions.
 - Bearer tokens are per-caller, per-generation, never logged.
-- Discovery lives under the state root (`--home`, `FLR_HOME`, else the
+- Discovery lives under the state root (`--home`, else the
   platform user-data dir) with owner-only permissions, atomic writes and
   OS-lease liveness cleanup of stale publications.
 - Tool input schemas are closed (`additionalProperties: false`, object

@@ -90,14 +90,13 @@ out of discovery to build an HTTP client.
 use fairliny_registrar::{CallerContext, McpApplication, McpServerDefinition,
     ContextField, lifecycle::EmbeddedLifecycleConfig, transport::EmbeddedServiceSpec};
 
-fn service<A>(action: &str, build: impl FnOnce() -> anyhow::Result<A>,
+fn service<A>(action: &str, approved_digest: Option<&str>, build: impl FnOnce() -> anyhow::Result<A>,
               definition: McpServerDefinition) -> anyhow::Result<serde_json::Value>
 where A: McpApplication + 'static, A::CallerContext: From<CallerContext> {
     let lifecycle = EmbeddedLifecycleConfig {
-        approved_digest_env: "EXAMPLE_APPROVED_DIGEST",
         serve_args: vec!["service".into(), "serve".into()],
     };
-    lifecycle.execute(action, || {
+    lifecycle.execute(action, approved_digest, || {
         let mut spec = EmbeddedServiceSpec::new(build()?, definition, vec!["caller-a".into()]);
         spec.context_headers.push(ContextField::new("scope", "x-example-scope", "EXAMPLE_SCOPE")?);
         // These must name actual catalog entries; mark every effect-bearing tool.
@@ -114,17 +113,21 @@ from the builder instead. The custom-application path requires a closed
 catalog and owns any per-tool authorization. The service supplies the verified
 provider, authenticated flag and declared attributes as `CallerContext`.
 
-`service start` launches the same executable with literal `serve_args` and
-passes its measured SHA-256 (also checking any existing approval). `serve`
-checks the approval before invoking the builder. Only the child builds the
+Embedded `start` and `reload` launch the same executable with literal `serve_args`
+and append `--approved-digest sha256:<lowercase hex>` using its measured bytes.
+The host must parse that argument in the child and pass it to `execute`; never
+store it in `serve_args` or registration data. Pass a trusted launcher's approval
+on each supervised invocation. A mismatch refuses reload before stopping the
+current generation. `serve` checks approval before invoking the builder.
+Only the child builds the
 application; `status` and `stop` need neither the catalog nor a backend.
 For example, a successful stop returns `{"ok":true,"status":"stopped","endpoint":null}`.
 
 Call `connector::run_with_options(args, &ConnectorOptions { diagnostic_prefix,
-caller_env_var, definition })` on the connector path. `args` excludes the
-executable and any host subcommand. Use the service's wire definition if its
+definition })` on the connector path. `args` includes `--caller <provider>` but
+excludes the executable and any host subcommand. Use the service's wire definition if its
 revisions or frame bound differ from `flr`. `ConnectorOptions::default()`
-uses `flr` diagnostics and `FLR_CALLER`. In all cases the connector takes its
+uses `flr` diagnostics. In all cases the connector takes its
 context, effect and control policy from owner-only discovery, and proves
 the serving peer before sending credentials or the request.
 
@@ -183,16 +186,20 @@ input_schema_json = '''
 Then:
 
 ```sh
-FLR_HOME=<state dir> flr service start --config services.toml
-FLR_HOME=<state dir> flr service status    # {"service":"flr","state":"running"}
-FLR_HOME=<state dir> flr service reload --config services.toml
-FLR_HOME=<state dir> flr service stop
+flr service start --config services.toml --home ./state
+flr service status --home ./state    # {"service":"flr","state":"running"}
+flr service reload --config services.toml --home ./state
+flr service stop --home ./state
 ```
+
+Direct developer launches may omit approval. For a supervised `serve`,
+`service start` or `service reload`, supply the launcher's `--approved-digest`
+on the command line. The detached child checks the same digest again.
 
 Each admitted caller connects through its own connector process:
 
 ```sh
-FLR_HOME=<state dir> flr connector --caller caller-a
+flr connector --caller caller-a --home ./state
 ```
 
 The caller's MCP client talks ordinary stdio JSON-RPC to the connector;
