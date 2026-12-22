@@ -23,6 +23,12 @@ Registration::new(
 Compose the registrations into a `Registry` (or let `Dispatcher` do it),
 build an `McpServerEngine` over a `McpServerDefinition`, and serve.
 
+- For a CLI or RPC descriptor table, use `Registration::from_capabilities`
+  with `&[CapabilityDescriptor]` in place of `Vec<ToolSpec>`. To import
+  `flr.catalog.v1`, use `CapabilityCatalog::from_json` or
+  `NativeSpec::discover_catalog(&source)` and pass `&catalog.tools`.
+  `effect` is required per descriptor. See the
+  [catalog contract](../../docs/integration-modes.md#automatic-catalog-sync).
 - `Dispatcher::with_tool_projection(ToolProjection::TopK { limit })` opts
   into query-bearing `tools/list` schema projection. The default is
   `ToolProjection::Full`; even in `TopK` mode, a query-less `tools/list`

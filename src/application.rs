@@ -19,7 +19,7 @@ pub const PROTOCOL_REVISION: &str = "2025-06-18";
 pub const COMPATIBLE_PROTOCOL_REVISIONS: &[&str] = &["2025-11-25"];
 
 /// The default frame bound for this service's MCP messages.
-pub const MAX_MCP_FRAME_BYTES: usize = 64 * 1024;
+pub const MAX_MCP_FRAME_BYTES: usize = 1024 * 1024;
 
 /// Whether a protocol revision is one this dispatcher can negotiate. Shared
 /// by the serving side and the connector, so the two never drift on what a

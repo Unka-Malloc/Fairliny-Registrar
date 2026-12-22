@@ -56,7 +56,7 @@ mod tests {
             }))
         });
         let caller = CallerContext {
-            provider_id: "codex".to_owned(),
+            provider_id: "caller-a".to_owned(),
             attributes: BTreeMap::new(),
             authenticated: true,
         };
@@ -71,6 +71,6 @@ mod tests {
         let result = backend.call(&request).unwrap();
         assert_eq!(result["tool"], "probe");
         assert_eq!(result["channel"], true);
-        assert_eq!(result["caller"], "codex");
+        assert_eq!(result["caller"], "caller-a");
     }
 }

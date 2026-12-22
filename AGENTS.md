@@ -7,8 +7,8 @@ registration seam, the authenticated loopback boundary, credential custody
 and service lifecycle. It must not grow agent semantics — no host names,
 no tool meanings, no conversation model. Host-specific surfaces (a host's
 admitted tools, its callers, its child protocol) live exclusively in
-declarative config such as `presets/`, never in the engine, registry or
-transport.
+deployment configuration, never in the engine, registry or transport.
+Keep checked-in presets, examples and test fixtures synthetic.
 
 ## Loopback-only authenticated boundary (hard rule)
 

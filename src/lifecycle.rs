@@ -121,7 +121,9 @@ fn foreign_discovery_published() -> bool {
     let Ok(path) = transport::discovery_path_read_only() else {
         return false;
     };
-    let Ok(Some(text)) = private_state::read_existing_private_text_bounded(&path, 16 * 1024) else {
+    let Ok(Some(text)) =
+        private_state::read_existing_private_text_bounded(&path, transport::MAX_DISCOVERY_BYTES)
+    else {
         return false;
     };
     match serde_json::from_str::<transport::DiscoveryDocument>(&text) {
@@ -623,7 +625,9 @@ fn foreign_document_verdict() -> ForeignVerdict {
         // permanent condition, never a transition worth waiting on.
         return ForeignVerdict::Inconclusive;
     };
-    let Ok(Some(text)) = private_state::read_existing_private_text_bounded(&path, 16 * 1024) else {
+    let Ok(Some(text)) =
+        private_state::read_existing_private_text_bounded(&path, transport::MAX_DISCOVERY_BYTES)
+    else {
         // An absent or unreadable document is the startup window only
         // while the state root's own evidence still reads: a lock or
         // marker error that is not contention is a permanent condition
@@ -711,7 +715,7 @@ fn foreign_document_verdict() -> ForeignVerdict {
         _ => ForeignVerdict::Unverified,
     };
     let same_document = || {
-        private_state::read_existing_private_text_bounded(&path, 16 * 1024)
+        private_state::read_existing_private_text_bounded(&path, transport::MAX_DISCOVERY_BYTES)
             .ok()
             .flatten()
             .is_some_and(|current| current == text)
@@ -2306,7 +2310,7 @@ mod tests {
         private_state::atomic_write_private_text_bounded(
             &root.join("discovery.json"),
             &serde_json::to_string(document).expect("document"),
-            16 * 1024,
+            transport::MAX_DISCOVERY_BYTES,
         )
         .expect("publish discovery");
     }
@@ -2322,7 +2326,7 @@ mod tests {
         private_state::atomic_write_private_text_bounded(
             &root.join("discovery.json"),
             &document.to_string(),
-            16 * 1024,
+            transport::MAX_DISCOVERY_BYTES,
         )
         .expect("publish discovery");
     }
@@ -2343,7 +2347,7 @@ mod tests {
         private_state::atomic_write_private_text_bounded(
             &root.join("discovery.json"),
             &document.to_string(),
-            16 * 1024,
+            transport::MAX_DISCOVERY_BYTES,
         )
         .expect("publish discovery");
     }
@@ -3202,7 +3206,7 @@ mod tests {
         drop(lease);
         halt_a.store(true, Ordering::SeqCst);
         halt_b.store(true, Ordering::SeqCst);
-        server_a.join().expect("predecessor fixture");
+        server_a.join().expect("initial fixture");
         server_b.join().expect("successor fixture");
         private_state::clear_state_root_override();
         fs::remove_dir_all(&root).expect("cleanup");

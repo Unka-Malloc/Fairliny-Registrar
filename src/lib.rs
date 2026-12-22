@@ -32,6 +32,7 @@
 
 pub mod application;
 pub mod backend;
+pub mod catalog_sync;
 pub mod config;
 pub mod connector;
 pub mod lifecycle;
@@ -55,6 +56,7 @@ pub use application::{
     supports_protocol_revision,
 };
 pub use backend::{InProcessBackend, NativeBackend, NativeSpec, REQUEST_PLACEHOLDER};
+pub use catalog_sync::{CapabilityCatalog, CapabilityDescriptor, CatalogSource};
 pub use registry::{CallerContext, ContextField, Registration, Registry, ToolSpec};
 pub use search::{
     DEFAULT_PROJECTION_LIMIT, DEFAULT_SEARCH_LIMIT, MAX_RETRIEVAL_DOCUMENT_BYTES,

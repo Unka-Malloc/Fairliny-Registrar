@@ -10,6 +10,7 @@
 //! * [`InProcessBackend`] — the embedding host's own handler, a trait-object
 //!   call performed in the dispatcher's process.
 
+mod discovery;
 mod in_process;
 mod native;
 
