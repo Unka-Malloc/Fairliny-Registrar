@@ -5,7 +5,7 @@
 //! `--embedded` to exercise an isolated downstream host composition instead.
 //!
 //! Fixture vocabulary for integration proofs (all synthetic):
-//! * request `"name": "fixture_hold"` — when `$FLR_STUB_DIR/hold` exists,
+//! * request `"name": "fixture_hold"`: when `hold` exists under `--stub-dir`,
 //!   writes `hold-started` and answers only once `released` appears, so a
 //!   proof can hold an ordinary call open;
 //! * request `"name": "fixture_cancel"` — writes `released`, ending the
@@ -13,14 +13,14 @@
 //! * request `"name": "fixture_drop"` — the child exits immediately without
 //!   replying, so the parent sees EOF mid-call (a post-write transport
 //!   failure whose outcome is unknown);
-//! * every reply echoes `marker` = `$FLR_STUB_MARKER`, proving the child
-//!   inherited the real environment rather than an empty one.
+//! * every reply echoes `--marker` and reports whether Cargo's nonsecret
+//!   package name survived the inherited environment.
 
 use serde_json::{Value, json};
 use std::env;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
-use std::path::PathBuf;
+use std::path::Path;
 use std::process::ExitCode;
 use std::thread;
 use std::time::Duration;
@@ -36,12 +36,8 @@ fn request_envelope(args: &[Value]) -> Option<Value> {
     })
 }
 
-fn work_dir() -> Option<PathBuf> {
-    env::var_os("FLR_STUB_DIR").map(PathBuf::from)
-}
-
-fn wait_for_release() {
-    let Some(root) = work_dir() else {
+fn wait_for_release(root: Option<&Path>) {
+    let Some(root) = root else {
         return;
     };
     if !root.join("hold").exists() {
@@ -55,7 +51,7 @@ fn wait_for_release() {
     }
 }
 
-fn execute(request: &Value) -> Value {
+fn execute(request: &Value, root: Option<&Path>, marker: &str) -> Value {
     let args = request["args"].as_array().cloned().unwrap_or_default();
     let envelope = request_envelope(&args);
     if let Some(name) = envelope
@@ -64,9 +60,9 @@ fn execute(request: &Value) -> Value {
         .and_then(Value::as_str)
     {
         match name {
-            "fixture_hold" => wait_for_release(),
+            "fixture_hold" => wait_for_release(root),
             "fixture_cancel" => {
-                if let Some(root) = work_dir() {
+                if let Some(root) = root {
                     let _ = fs::write(root.join("released"), "yes");
                 }
             }
@@ -80,14 +76,28 @@ fn execute(request: &Value) -> Value {
     json!({
         "args": args,
         "request": envelope.unwrap_or(Value::Null),
-        "marker": env::var("FLR_STUB_MARKER").unwrap_or_default(),
+        "marker": marker,
+        "inherited": env::var("CARGO_PKG_NAME").as_deref() == Ok(env!("CARGO_PKG_NAME")),
+        "overridden": env::var("CARGO_PKG_VERSION").as_deref() == Ok("overridden"),
     })
 }
 
 fn main() -> ExitCode {
-    if env::args().nth(1).as_deref() == Some("--embedded") {
-        return embedded_host::run();
+    let args = env::args().skip(1).collect::<Vec<_>>();
+    if let [mode, rest @ ..] = args.as_slice()
+        && mode == "--embedded"
+    {
+        return embedded_host::run(rest);
     }
+    let (root, marker) = match args.as_slice() {
+        [] => (None, ""),
+        [dir_flag, root, marker_flag, marker]
+            if dir_flag == "--stub-dir" && marker_flag == "--marker" =>
+        {
+            (Some(Path::new(root)), marker.as_str())
+        }
+        _ => return ExitCode::FAILURE,
+    };
     let stdin = std::io::stdin();
     let mut output = std::io::stdout();
     for line in BufReader::new(stdin.lock()).lines() {
@@ -117,7 +127,7 @@ fn main() -> ExitCode {
                 "id": request["id"],
                 "workflowId": request["workflowId"],
                 "ok": true,
-                "result": execute(&request),
+                "result": execute(&request, root, marker),
             }),
             Err(_) => json!({
                 "protocol": "flr.stdio.v1",

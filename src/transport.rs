@@ -2240,7 +2240,7 @@ fn exchange(
     body: &[u8],
     definition: &McpServerDefinition,
     deadline: ExchangeDeadline,
-    forward_context: bool,
+    context: impl Fn(&str) -> Option<String>,
 ) -> Result<(u16, Option<String>, Vec<u8>), ExchangeFailure> {
     let Some(port) = control_port(&discovery.endpoint) else {
         return Err(ExchangeFailure::Transport);
@@ -2288,13 +2288,11 @@ fn exchange(
     // Forward each declared context field whose environment variable is
     // set: the mapping arrives inside the published discovery document,
     // so the connector never carries its own copy.
-    if forward_context {
-        for field in &discovery.context_headers {
-            if let Ok(value) = std::env::var(&field.env)
-                && valid_context_header(&value)
-            {
-                set_request_header(&mut headers, &field.header, value);
-            }
+    for field in &discovery.context_headers {
+        if let Some(value) = context(&field.env)
+            && valid_context_header(&value)
+        {
+            set_request_header(&mut headers, &field.header, value);
         }
     }
     if let Some(session_id) = session_id {
@@ -2377,6 +2375,24 @@ pub fn connector_exchange(
     body: &[u8],
     definition: &McpServerDefinition,
 ) -> Result<(u16, Option<String>, Vec<u8>), ConnectorExchangeError> {
+    connector_exchange_with_context(
+        discovery,
+        session_id,
+        protocol_revision,
+        body,
+        definition,
+        |key| std::env::var(key).ok(),
+    )
+}
+
+fn connector_exchange_with_context(
+    discovery: &ConnectorDiscovery,
+    session_id: Option<&str>,
+    protocol_revision: &str,
+    body: &[u8],
+    definition: &McpServerDefinition,
+    context: impl Fn(&str) -> Option<String>,
+) -> Result<(u16, Option<String>, Vec<u8>), ConnectorExchangeError> {
     if !definition.supports_protocol_revision(protocol_revision) {
         return Err(ConnectorExchangeError::Transport);
     }
@@ -2391,7 +2407,7 @@ pub fn connector_exchange(
             read: None,
             write: None,
         },
-        true,
+        context,
     )
     .map_err(|failure| match failure {
         ExchangeFailure::StalePeer => ConnectorExchangeError::StalePeer,
@@ -2464,7 +2480,7 @@ fn health_exchange(
             read: Some(Duration::from_secs(2)),
             write: Some(Duration::from_secs(2)),
         },
-        false,
+        |_| None,
     )
     .map_err(|failure| {
         anyhow!(match failure {
@@ -2659,32 +2675,31 @@ mod tests {
     /// answer — the bounded-connection cap legitimately drops what it cannot
     /// schedule under parallel test load, which says nothing about the
     /// session behavior under test.
+    fn retry_exchange<T>(request: impl Fn() -> Result<T, ConnectorExchangeError>) -> T {
+        for _ in 0..4 {
+            match request() {
+                Ok(response) => return response,
+                Err(_) => thread::sleep(Duration::from_millis(25)),
+            }
+        }
+        request().expect("the exchange must eventually connect")
+    }
+
     fn exchange_or_retry(
         discovery: &ConnectorDiscovery,
         session: Option<&str>,
         body: &[u8],
         definition: &McpServerDefinition,
     ) -> (u16, Option<String>, Vec<u8>) {
-        for _ in 0..4 {
-            match connector_exchange(
+        retry_exchange(|| {
+            connector_exchange(
                 discovery,
                 session,
                 crate::application::PROTOCOL_REVISION,
                 body,
                 definition,
-            ) {
-                Ok(response) => return response,
-                Err(_) => thread::sleep(Duration::from_millis(25)),
-            }
-        }
-        connector_exchange(
-            discovery,
-            session,
-            crate::application::PROTOCOL_REVISION,
-            body,
-            definition,
-        )
-        .expect("the exchange must eventually connect")
+            )
+        })
     }
 
     fn initialize_body(revision: &str) -> Vec<u8> {
@@ -3431,18 +3446,24 @@ mod tests {
                 let _ = seen.send(request.caller.attributes.get("acceptHeader").cloned());
                 Ok(serde_json::json!({}))
             }),
-            vec![ContextField::new("acceptHeader", "accept", "FLR_FIXTURE_ACCEPT").unwrap()],
+            vec![ContextField::new("acceptHeader", "accept", "ACCEPT_HEADER").unwrap()],
         );
         let discovery = load_connector_discovery("fixture").unwrap();
-        // The variable is unique to this test and the lock serializes the
-        // state-root fixtures, so nothing else observes it.
-        unsafe { std::env::set_var("FLR_FIXTURE_ACCEPT", "fixture-accept.v1") };
-
-        let (status, session, _) = exchange_or_retry(
-            &discovery,
+        let exchange = |session: Option<&str>, body: &[u8]| {
+            retry_exchange(|| {
+                connector_exchange_with_context(
+                    &discovery,
+                    session,
+                    crate::application::PROTOCOL_REVISION,
+                    body,
+                    &definition,
+                    |key| (key == "ACCEPT_HEADER").then(|| "fixture-accept".to_owned()),
+                )
+            })
+        };
+        let (status, session, _) = exchange(
             None,
             &initialize_body(crate::application::PROTOCOL_REVISION),
-            &definition,
         );
         assert_eq!(status, 200, "a mapped accept must not double the line");
         let session = session.expect("initialize mints the session");
@@ -3458,18 +3479,17 @@ mod tests {
             crate::application::MAX_MCP_FRAME_BYTES,
         )
         .unwrap();
-        let (status, _, _) = exchange_or_retry(&discovery, Some(&session), &call, &definition);
+        let (status, _, _) = exchange(Some(&session), &call);
         assert_eq!(status, 200);
         assert_eq!(
             observed
                 .recv_timeout(Duration::from_secs(10))
                 .expect("the backend saw the call")
                 .as_deref(),
-            Some("fixture-accept.v1"),
+            Some("fixture-accept"),
             "the declared value replaced the default accept line"
         );
 
-        unsafe { std::env::remove_var("FLR_FIXTURE_ACCEPT") };
         drop(service);
         crate::private_state::clear_state_root_override();
         fs::remove_dir_all(&root).unwrap();

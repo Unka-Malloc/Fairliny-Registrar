@@ -19,7 +19,7 @@ own process serving declaratively-registered tool services.
   query-bearing `tools/list` schema projection; omit it (or set `"full"`)
   for the traditional complete list. A query-less list is always full, and
   `tools/search` works in either mode.
-- State root — resolves as `--home`, then `FLR_HOME`, then the platform
+- State root: resolves as `--home`, then the platform
   user-data dir. Holds owner-only `discovery.json` (endpoint, generation,
   per-caller bearer tokens). Every command touching a running sidecar needs
   the same state root.
@@ -33,6 +33,11 @@ flr service status                          # {"service":"flr","state":"running"
 flr service reload --config services.toml   # new generation, live swap
 flr service stop                            # withdraws discovery
 ```
+
+For supervised launches, pass `--approved-digest sha256:<lowercase hex>`
+to `serve`, `service start` or `service reload` from the trusted launcher,
+not the service file. A mismatch refuses startup before serving or reload
+before stopping the running service. Direct developer runs may omit it.
 
 `status` is a real health probe — authenticated initialize plus the exact
 ordered union catalog — not just process liveness. A crashed service leaves
