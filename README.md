@@ -141,4 +141,4 @@ tests/serve.rs         end-to-end contract proof over the stub backend
 scripts/verify.sh   # fmt --check, clippy -D warnings, workspace tests
 ```
 
-License: AGPL-3.0-or-later.
+License: Apache-2.0.
