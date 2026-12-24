@@ -101,6 +101,20 @@ impl std::fmt::Debug for NativeSpec {
 }
 
 impl NativeSpec {
+    pub(crate) fn command(&self, args: &[String]) -> Command {
+        let mut command = Command::new(&self.program);
+        command
+            .args(args)
+            .envs(&self.env)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        command
+    }
+
+    pub(crate) fn is_jsonrpc(&self) -> bool {
+        self.protocol == JSONRPC_STDIO
+    }
+
     pub fn new(
         program: impl Into<String>,
         args: Vec<String>,
@@ -133,7 +147,7 @@ impl NativeSpec {
                 && self.max_frame_bytes < usize::MAX,
             "flr_native_spec_invalid"
         );
-        if self.protocol == JSONRPC_STDIO {
+        if self.is_jsonrpc() {
             ensure!(
                 self.method
                     .as_deref()
@@ -141,10 +155,9 @@ impl NativeSpec {
                     && self
                         .result_pointer
                         .as_deref()
-                        .is_none_or(|p| (p == "/result" || p.starts_with("/result/"))
-                            && p.split('~')
-                                .skip(1)
-                                .all(|rest| rest.starts_with(['0', '1']))),
+                        .is_none_or(
+                            |p| (p == "/result" || p.starts_with("/result/")) && valid_pointer(p)
+                        ),
                 "flr_native_spec_invalid"
             );
         } else {
@@ -155,6 +168,36 @@ impl NativeSpec {
         }
         Ok(())
     }
+}
+
+pub(crate) fn valid_pointer(pointer: &str) -> bool {
+    (pointer.is_empty() || pointer.starts_with('/'))
+        && pointer
+            .split('~')
+            .skip(1)
+            .all(|rest| rest.starts_with(['0', '1']))
+}
+
+/// Notifications cannot settle a pending call or discovery request.
+pub(crate) fn jsonrpc_reply<'a>(frame: &'a Value, id: &str) -> Result<Option<&'a Value>> {
+    ensure!(
+        frame["jsonrpc"] == "2.0" && frame.get("error").is_none(),
+        "flr_rpc_invalid"
+    );
+    if frame.get("id").is_none()
+        && frame["method"].is_string()
+        && frame.get("result").is_none()
+        && frame
+            .get("params")
+            .is_none_or(|v| v.is_object() || v.is_array())
+    {
+        return Ok(None);
+    }
+    ensure!(
+        frame["id"] == id && frame.get("method").is_none() && frame.get("result").is_some(),
+        "flr_rpc_invalid"
+    );
+    Ok(Some(frame))
 }
 
 /// One reusable native session. The pool bounds concurrency at the admission
@@ -169,18 +212,9 @@ struct ChildSession {
 
 impl ChildSession {
     fn start(spec: &NativeSpec) -> Result<Self> {
-        // Environment fidelity: the child inherits the user's real
-        // environment; spec.env applies only declared overrides.
-        let mut command = Command::new(&spec.program);
-        command
-            .args(&spec.args)
+        let mut child = spec
+            .command(&spec.args)
             .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-        for (name, value) in &spec.env {
-            command.env(name, value);
-        }
-        let mut child = command
             .spawn()
             .map_err(|_| anyhow!("flr_backend_unavailable"))?;
         let input = child
@@ -207,7 +241,7 @@ impl ChildSession {
         self.sequence += 1;
         let id = self.sequence.to_string();
         let input = self.input.as_mut().ok_or(SessionFailure::Unsent)?;
-        let jsonrpc = spec.protocol == JSONRPC_STDIO;
+        let jsonrpc = spec.is_jsonrpc();
         let request = if jsonrpc {
             let params = if spec.invoke.is_empty() {
                 envelope
@@ -250,23 +284,10 @@ impl ChildSession {
             }
             let frame: Value = serde_json::from_slice(&bytes).map_err(|_| SessionFailure::Sent)?;
             if jsonrpc {
-                if frame["jsonrpc"] != "2.0" || frame.get("error").is_some() {
-                    return Err(SessionFailure::Sent);
-                }
-                // A progress notification is not a reply. Only the response
-                // correlated with this request can settle it or free the session.
-                if frame.get("id").is_none()
-                    && frame["method"].is_string()
-                    && frame.get("result").is_none()
-                    && frame
-                        .get("params")
-                        .is_none_or(|v| v.is_object() || v.is_array())
-                {
+                let Some(frame) = jsonrpc_reply(&frame, &id).map_err(|_| SessionFailure::Sent)?
+                else {
                     continue;
-                }
-                if frame["id"] != id || frame.get("method").is_some() {
-                    return Err(SessionFailure::Sent);
-                }
+                };
                 return frame
                     .pointer(spec.result_pointer.as_deref().unwrap_or("/result"))
                     .cloned()
@@ -376,10 +397,9 @@ impl ToolHandler for NativeBackend {
 /// The call envelope handed to the child:
 /// `{"name": tool, "arguments": {...}, "caller": {"providerId": ..., ...attrs}}`.
 ///
-/// Declared context attributes flatten into the caller scope, keeping the
-/// distinction the lifted contract draws: an attribute the caller never sent
-/// is absent, while an empty one cannot arrive at all — the header admission
-/// already rejected it. `providerId` is written last and reserved names are
+/// Declared context attributes flatten into the caller scope. Omitted
+/// attributes stay absent; header admission rejects empty values.
+/// `providerId` is written last and reserved names are
 /// never flattened: the backend always sees the identity admission proved,
 /// even for a caller context constructed outside the declared channel.
 fn call_envelope(request: &ToolRequest<'_>) -> Value {
@@ -444,34 +464,34 @@ mod tests {
 
     #[test]
     fn the_envelope_flattens_declared_scope_and_omits_absent_attributes() {
-        let arguments = Map::from_iter([("prompt".to_owned(), json!("ordinary text"))]);
-        let unscoped = caller("codex", &[]);
+        let arguments = Map::from_iter([("text".to_owned(), json!("ordinary text"))]);
+        let unscoped = caller("caller-a", &[]);
         let envelope = call_envelope(&request(&unscoped, &arguments, Channel::General));
         assert_eq!(
             envelope,
             json!({
                 "name": "fixture_tool",
-                "arguments": {"prompt": "ordinary text"},
-                "caller": {"providerId": "codex"},
+                "arguments": {"text": "ordinary text"},
+                "caller": {"providerId": "caller-a"},
             })
         );
 
         let scoped = caller(
-            "cursor",
+            "caller-b",
             &[
-                ("conversationId", "conversation:one"),
-                ("membershipId", "membership:worker"),
-                ("parentDispatchId", "dispatch:parent"),
+                ("scopeId", "scope:one"),
+                ("regionId", "region:worker"),
+                ("traceId", "trace:parent"),
             ],
         );
         let envelope = call_envelope(&request(&scoped, &arguments, Channel::General));
         assert_eq!(
             envelope["caller"],
             json!({
-                "providerId": "cursor",
-                "conversationId": "conversation:one",
-                "membershipId": "membership:worker",
-                "parentDispatchId": "dispatch:parent",
+                "providerId": "caller-b",
+                "scopeId": "scope:one",
+                "regionId": "region:worker",
+                "traceId": "trace:parent",
             })
         );
         // The authenticated flag never crosses the backend boundary.
@@ -485,28 +505,28 @@ mod tests {
         // the child sees is the one admission proved, not a declared claim.
         let arguments = Map::new();
         let forged = caller(
-            "codex",
+            "caller-a",
             &[
                 ("providerId", "someone-else"),
                 ("authenticated", "true"),
-                ("conversationId", "conversation:one"),
+                ("scopeId", "scope:one"),
             ],
         );
         let envelope = call_envelope(&request(&forged, &arguments, Channel::General));
         assert_eq!(
             envelope["caller"],
             json!({
-                "providerId": "codex",
-                "conversationId": "conversation:one",
+                "providerId": "caller-a",
+                "scopeId": "scope:one",
             })
         );
     }
 
     #[test]
     fn invoke_substitution_replaces_only_the_request_placeholder() {
-        let envelope = json!({"name":"t","arguments":{},"caller":{"providerId":"codex"}});
+        let envelope = json!({"name":"t","arguments":{},"caller":{"providerId":"caller-a"}});
         let invoke = vec![
-            "subagents".to_owned(),
+            "items".to_owned(),
             "execute".to_owned(),
             "--stdin-json".to_owned(),
             "{request}".to_owned(),
@@ -515,7 +535,7 @@ mod tests {
         assert_eq!(
             rendered,
             vec![
-                "subagents".to_owned(),
+                "items".to_owned(),
                 "execute".to_owned(),
                 "--stdin-json".to_owned(),
                 envelope.to_string(),

@@ -5,10 +5,10 @@ Fairliny-Registrar embeds cleanly as a host's tool registration engine. A host r
 ## Two serving shapes, one registry
 
 - **Standalone** — the `flr` binary or library serving a host's own boundary over stdio or loopback HTTP with per-caller ephemeral bearer tokens.
-- **Composed** — embedded inside a host face such as Fairliny-Gateway, serving MCP alongside model forwarding.
+- **Composed** — embedded in a host application, serving MCP alongside its other interfaces.
 
 Both shapes share one `Registry` constructed at the composition root so auth domains, catalogs, and token issuers stay unified across every exposed face.
 
 ## Generic core, declarative presets
 
-The core handles registration, catalog union, ownership routing, and the loopback boundary, while host-specific tools, admitted callers, and child-protocol choices live in declarative presets (`presets/`). The `Dispatcher` type name reflects internal ownership routing across registrations.
+The core handles registration, catalog union, ownership routing, and the loopback boundary. Each deployment supplies its own tools, admitted callers and child protocol. `presets/example.toml` demonstrates that configuration with synthetic data.

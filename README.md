@@ -34,6 +34,15 @@ The [integration guide](docs/integration-modes.md) covers the Rust SDK,
 - **Registration** — a service name + version, an ordered tool catalog, a
   caller allowlist, a handler backend, and an optional control-channel
   reservation for cancellation-class tools.
+- **Automatic catalog sync** — use `[service.catalog]` with
+  `args = ["catalog", "--json"]` or `method = "rpc.discover"` for a
+  `jsonrpc.stdio.v2` backend. Startup and `flr service reload` import one
+  `flr.catalog.v1` snapshot per configured service, after any static tools.
+  Every descriptor requires an explicit `effect` boolean. Discovery errors,
+  invalid schemas and collisions stop startup before anything binds.
+  Rust hosts can use `Registration::from_capabilities` directly.
+  See [catalog sync](docs/integration-modes.md#automatic-catalog-sync)
+  for the wire format, envelope pointers and discovery limits.
 - **Union catalog** — `tools/list` returns every registration's tools in
   declaration order. `tools/call` routes to the owning registration and
   enforces that registration's caller allowlist.
@@ -42,14 +51,14 @@ The [integration guide](docs/integration-modes.md) covers the Rust SDK,
   prose with Okapi BM25, reranks the candidate set with a lightweight
   character-trigram semantic pass (morphology and typo proximity, no model
   or network), then returns the top-K complete catalog entries for a
-  natural-language intent (`{"query":"delete a conversation", "limit":5}`
+  natural-language intent (`{"query":"delete a collection", "limit":5}`
   → `{query, limit, total, semanticRerank, tools, matches}`; default 10,
   max 100). A caller can project only the matching subset into its context
   instead of listing the whole union first. The index is built once from
   the served catalog, matching `listChanged: false`.
 - **On-demand projection** — a `[server] projection = "top_k"` deployment
   (with `top_k = <1..100>`) accepts an intent on `tools/list` itself:
-  `{"query":"delete a conversation","limit":5}` returns only the ranked
+  `{"query":"delete a collection","limit":5}` returns only the ranked
   schemas plus a `projection` block. Omitting the query — or keeping the
   traditional `projection = "full"` default — still returns the complete
   catalog, and every omitted entry remains callable. 100+ mounted tools can
@@ -92,7 +101,7 @@ The [integration guide](docs/integration-modes.md) covers the Rust SDK,
   session holds its slot: a live connector replays the client's own
   `initialize` to mint a replacement and retries the frame once,
   invisibly to the caller, so a connector may idle as long as its caller
-  process lives (an overnight IDE or agent session is the normal case).
+  process lives, including across overnight idle periods.
 - An effect-bearing call (`effect = true`) whose transport fails mid-flight
   is reported `mcp_outcome_unknown` and is never replayed by a connector.
 - Backend children inherit the real environment plus explicit `env`
@@ -109,6 +118,7 @@ src/search.rs          generic BM25 + trigram-semantic retrieval core;
                        projection and the host-mountable
                        text_search/text_similarity tools
 src/registry.rs        Registration/Registry/ToolSpec/CallerContext/Channel
+src/catalog_sync.rs    versioned capability descriptors and SDK registration
 src/application.rs     Dispatcher = McpApplication over the Registry
 src/backend/           NativeBackend (pooled child) + InProcessBackend
 src/transport.rs       authenticated loopback HTTP + discovery + health
@@ -119,7 +129,7 @@ src/connector.rs       stdio→HTTP caller bridge
 src/config.rs          services.toml composition root
 src/bin/flr.rs        the binary
 src/bin/stub_backend.rs  synthetic framed-protocol fixture for tests
-presets/               declarative service files (incl. subagents)
+presets/example.toml   synthetic service with a reserved control tool
 docs/integration-modes.md
 skills/                sdk + sidecar host skills
 tests/serve.rs         end-to-end contract proof over the stub backend

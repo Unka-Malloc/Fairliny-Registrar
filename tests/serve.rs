@@ -2,13 +2,14 @@
 //!
 //! The subject is the real `flr` binary serving declaratively-registered
 //! services; every backend session is the deterministic `flr-stub-backend`
-//! fixture — an echo responder with no tools, no network and no agent. The
+//! fixture — an echo responder with synthetic data and no network. The
 //! proofs cover the union catalog, per-registration caller admission, the
 //! reserved control channel, tool search, Top-K schema projection, connector
-//! reload behaviour and lifecycle custody, never a real Agent conversation.
+//! reload behaviour and lifecycle custody.
 
 #![cfg(unix)]
 
+use fairliny_registrar::MAX_MCP_FRAME_BYTES;
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
@@ -444,6 +445,374 @@ fn jsonrpc_native_backend_uses_declared_methods_parameters_and_result_pointer() 
     assert!(child.wait().unwrap().success());
 }
 
+fn sync_service(rpc: bool, source: &str) -> String {
+    let backend = if rpc {
+        r#"protocol = "jsonrpc.stdio.v2"
+method = "fixture.invoke"
+result_pointer = "/result/json""#
+    } else {
+        r#"protocol = "flr.stdio.v1"
+invoke = ["echo", "{request}"]"#
+    };
+    format!(
+        r#"[[service]]
+name = "synced"
+callers = ["fixture"]
+[service.backend]
+program = "{STUB}"
+args = ["--stub-dir", "{{stub-dir}}", "--marker", "sync"]
+env = {{ CARGO_PKG_VERSION = "overridden" }}
+{backend}
+[service.catalog]
+{source}
+"#
+    )
+}
+
+fn catalog_document(name: &str) -> Value {
+    let schema = json!({"type":"object","additionalProperties":false,
+                        "properties":{"text":{"type":"string"}},"required":["text"]});
+    json!({"schema":"flr.catalog.v1","tools":[
+        {"name":name,"description":"synthetic quartz","inputSchema":schema,"effect":false},
+        {"name":"fixture_drop","inputSchema":schema,"effect":true,"control":true},
+    ]})
+}
+
+fn exercise_catalog_sync(rpc: bool) {
+    let config = |wrapped| {
+        let source = match (rpc, wrapped) {
+            (true, true) => {
+                "method='fixture.discover'\nparams={wrapped=true}\ncatalog_pointer='/data'"
+            }
+            (true, false) => "method='fixture.discover'",
+            (false, true) => {
+                "args=['--catalog-stdin','{stub-dir}']\nstdin='{\"wrapped\":true}'\ncatalog_pointer='/data'"
+            }
+            (false, false) => "args=['--catalog','{stub-dir}']",
+        };
+        let service = sync_service(rpc, source);
+        let service = if rpc {
+            service
+        } else {
+            service.replace(
+                "[service.backend]",
+                "control=['fixture_drop']\n[service.backend]",
+            ) + &tool("local", false)
+        };
+        format!("[server]\nprojection='top_k'\ntop_k=1\n{service}")
+    };
+    let fixture = Fixture::with_config(Some(config(true)));
+    let path = fixture.stub_dir.join("catalog.json");
+    fs::write(&path, catalog_document("first").to_string()).unwrap();
+    assert_eq!(fixture.lifecycle("start")["state"], "running");
+    let policy: Value =
+        serde_json::from_slice(&fs::read(fixture.home.join("discovery.json")).unwrap()).unwrap();
+    assert_eq!(policy["effectTools"], json!(["fixture_drop"]));
+    assert_eq!(policy["controlTools"], json!(["fixture_drop"]));
+    let mut child = fixture.connector("fixture");
+    let mut input = child.stdin.take().unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    initialize(&mut input, &mut output);
+    let mut request = |id, method: &str, params: Value| {
+        exchange(
+            &mut input,
+            &mut output,
+            json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}),
+        )
+    };
+    let full = request(2, "tools/list", json!({}));
+    let names = full["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["name"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        names,
+        if rpc {
+            vec!["first", "fixture_drop"]
+        } else {
+            vec!["local", "first", "fixture_drop"]
+        }
+    );
+    let ranked = request(3, "tools/search", json!({"query":"quartz"}));
+    assert_eq!(ranked["result"]["tools"][0]["name"], "first");
+    let projected = request(4, "tools/list", json!({"query":"quartz"}));
+    assert_eq!(projected["result"]["projection"]["limit"], 1);
+    assert_eq!(
+        projected["result"]["tools"][0]["inputSchema"],
+        catalog_document("first")["tools"][0]["inputSchema"]
+    );
+    let call = |name: &str| json!({"name":name,"arguments":{"text":"hello"}});
+    let called = request(5, "tools/call", call("first"));
+    let payload = &called["result"]["structuredContent"];
+    let envelope = if rpc {
+        assert_eq!(payload["method"], "fixture.invoke");
+        &payload["params"]
+    } else {
+        &payload["request"]
+    };
+    assert_eq!(
+        envelope,
+        &json!({"name":"first","arguments":{"text":"hello"},"caller":{"providerId":"fixture"}})
+    );
+    let lost = request(6, "tools/call", call("fixture_drop"));
+    let failure = &lost["result"]["structuredContent"];
+    assert_eq!(failure["reasonCode"], "mcp_outcome_unknown");
+    assert_eq!(failure["requestMayHaveExecuted"], true);
+    assert_eq!(failure["retryable"], false);
+    assert_eq!(
+        fs::read_to_string(fixture.stub_dir.join("drops")).unwrap(),
+        "once\n"
+    );
+
+    fs::write(&path, catalog_document("second").to_string()).unwrap();
+    fs::write(
+        &fixture.config,
+        config(false).replace("{stub-dir}", fixture.stub_dir.to_str().unwrap()),
+    )
+    .unwrap();
+    assert_eq!(
+        request(7, "tools/search", json!({"query":"quartz"}))["result"]["tools"][0]["name"],
+        "first"
+    );
+    assert_eq!(fixture.lifecycle("reload")["state"], "running");
+    assert_eq!(
+        request(8, "tools/search", json!({"query":"quartz"}))["result"]["tools"][0]["name"],
+        "second"
+    );
+    assert!(
+        request(9, "tools/call", call("first"))
+            .get("error")
+            .is_some()
+    );
+    assert_eq!(
+        request(10, "tools/call", call("second"))["result"]["isError"],
+        false
+    );
+    assert_eq!(
+        fs::read_to_string(fixture.stub_dir.join("discoveries")).unwrap(),
+        "once\nonce\n"
+    );
+    drop(input);
+    assert!(child.wait().unwrap().success());
+}
+
+#[test]
+fn example_preset_serves_its_declared_tools_and_caller_scope() {
+    let config = include_str!("../presets/example.toml").replace(
+        "program = \"example-backend\"",
+        &format!("program = {STUB:?}"),
+    );
+    let fixture = Fixture::with_config(Some(config));
+    fixture.lifecycle("start");
+    let policy: Value =
+        serde_json::from_slice(&fs::read(fixture.home.join("discovery.json")).unwrap()).unwrap();
+    assert_eq!(policy["effectTools"], json!(["item_apply", "item_cancel"]));
+    assert_eq!(policy["controlTools"], json!(["item_cancel"]));
+    let mut child = Command::new(FLR)
+        .args(["connector", "--caller", "caller-a"])
+        .arg("--home")
+        .arg(&fixture.home)
+        .env("EXAMPLE_SCOPE", "sample")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    initialize(&mut input, &mut output);
+    let list = exchange(
+        &mut input,
+        &mut output,
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}),
+    );
+    let names = list["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        names,
+        ["item_list", "item_inspect", "item_apply", "item_cancel"]
+    );
+    for (id, (name, arguments)) in [
+        ("item_list", json!({})),
+        ("item_inspect", json!({"id":"one"})),
+        ("item_apply", json!({"id":"one","value":"sample"})),
+        ("item_cancel", json!({"operationId":"two"})),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let reply = exchange(
+            &mut input,
+            &mut output,
+            json!({"jsonrpc":"2.0","id":id+3,"method":"tools/call","params":{"name":name,"arguments":arguments}}),
+        );
+        assert_eq!(
+            reply["result"]["structuredContent"]["request"],
+            json!({"name":name,"arguments":arguments,"caller":{"providerId":"caller-a","scope":"sample"}})
+        );
+    }
+    drop(input);
+    assert!(child.wait().unwrap().success());
+}
+
+#[test]
+fn cli_catalog_sync_rebuilds_the_snapshot_on_reload() {
+    exercise_catalog_sync(false);
+}
+
+#[test]
+fn jsonrpc_catalog_sync_rebuilds_the_snapshot_on_reload() {
+    exercise_catalog_sync(true);
+}
+
+#[test]
+fn large_structured_replies_fit_until_the_encoded_frame_exceeds_the_limit() {
+    let fixture = Fixture::with_config(Some(sync_service(true, "method='fixture.discover'")));
+    fs::write(
+        fixture.stub_dir.join("catalog.json"),
+        catalog_document("sample").to_string(),
+    )
+    .unwrap();
+    fixture.lifecycle("start");
+    let mut child = fixture.connector("fixture");
+    let mut input = child.stdin.take().unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    initialize(&mut input, &mut output);
+    let mut call = |id, text: &str| {
+        exchange(
+            &mut input,
+            &mut output,
+            json!({"jsonrpc":"2.0","id":id,"method":"tools/call",
+               "params":{"name":"sample","arguments":{"text":text}}}),
+        )
+    };
+
+    // Both representations travel in the same MCP frame.
+    let text = "x".repeat(36 * 1024);
+    let reply = call(2, &text);
+    let result = &reply["result"];
+    assert_eq!(result["isError"], false);
+    assert_eq!(
+        result["structuredContent"]["params"]["arguments"]["text"],
+        text
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(result["content"][0]["text"].as_str().unwrap()).unwrap(),
+        result["structuredContent"]
+    );
+    let oversized = call(3, &"x".repeat(MAX_MCP_FRAME_BYTES / 2 + 1));
+    assert_eq!(oversized["id"], 3);
+    assert_eq!(
+        oversized["error"]["data"]["reasonCode"],
+        "mcp_result_too_large"
+    );
+    drop(input);
+    assert!(child.wait().unwrap().success());
+}
+
+#[test]
+fn catalog_sync_refuses_invalid_sources_before_publishing() {
+    let fixture = Fixture::new();
+    let cli = sync_service(false, "args=['--catalog','{stub-dir}']");
+    let rpc = sync_service(true, "method='fixture.discover'");
+    let valid = catalog_document("item").to_string();
+    let refuse = |config: &str, document: &str, reason: &str| {
+        fs::write(
+            &fixture.config,
+            config.replace("{stub-dir}", fixture.stub_dir.to_str().unwrap()),
+        )
+        .unwrap();
+        fs::write(fixture.stub_dir.join("catalog.json"), document).unwrap();
+        let out = fixture.service(&["serve", "--config", fixture.config.to_str().unwrap()]);
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success() && error.contains(reason),
+            "{reason}: {error}"
+        );
+        assert!(!fixture.home.join("discovery.json").exists());
+    };
+    refuse(&cli, "{", "flr_catalog_invalid");
+    // The CLI fixture appends a newline. At that exact limit, one extra
+    // byte, RPC framing or a merged static entry must each fail closed.
+    let padding = "x".repeat(MAX_MCP_FRAME_BYTES - valid.len() - 1);
+    let full = valid.replacen("quartz", &format!("quartz{padding}"), 1);
+    assert_eq!(full.len() + 1, MAX_MCP_FRAME_BYTES);
+    refuse(&cli, &format!("{full} "), "flr_catalog_too_large");
+    refuse(&rpc, &full, "flr_catalog_too_large");
+    let combined = format!("{cli}{}", tool("local", false));
+    refuse(&combined, &full, "mcp_message_too_large");
+    refuse(
+        &cli,
+        r#"{"schema":"flr.catalog.v1","tools":[]}"#,
+        "flr_service_tools_empty",
+    );
+    refuse(
+        &cli,
+        &catalog_document("fixture_drop").to_string(),
+        "flr_tool_name_collision",
+    );
+    refuse(
+        &format!("{cli}{}", tool("item", false)),
+        &valid,
+        "flr_tool_name_collision",
+    );
+    let sibling = rpc.replace("name = \"synced\"", "name = \"sibling\"");
+    refuse(
+        &format!("{cli}{sibling}"),
+        &valid,
+        "flr_tool_name_collision",
+    );
+    refuse(
+        &cli.replace(
+            "[service.backend]",
+            "control=['missing']\n[service.backend]",
+        ),
+        &valid,
+        "flr_control_tool_undeclared",
+    );
+    let mut open = catalog_document("item");
+    open["tools"][0]["inputSchema"]["additionalProperties"] = json!(true);
+    refuse(&cli, &open.to_string(), "flr_tool_spec_invalid");
+    open["tools"][0]["inputSchema"]
+        .as_object_mut()
+        .unwrap()
+        .remove("additionalProperties");
+    refuse(&rpc, &open.to_string(), "flr_tool_spec_invalid");
+    refuse(
+        &cli.replace("--catalog", "--catalog-fail"),
+        &valid,
+        "flr_catalog_exit_failed",
+    );
+    refuse(
+        &rpc.replace("fixture.discover", "fixture.wrong_id"),
+        &valid,
+        "flr_rpc_invalid",
+    );
+    for source in [&cli, &rpc] {
+        refuse(
+            &format!("{source}catalog_pointer='/absent'\n"),
+            &valid,
+            "flr_catalog_pointer_missing",
+        );
+    }
+    fs::write(fixture.stub_dir.join("stall"), "").unwrap();
+    for source in [&cli, &rpc] {
+        let start = std::time::Instant::now();
+        refuse(
+            &format!("{source}timeout_ms=100\n"),
+            &valid,
+            "flr_catalog_timeout",
+        );
+        assert!(start.elapsed() < Duration::from_secs(3));
+    }
+    assert_eq!(fixture.lifecycle("status")["state"], "stopped");
+}
+
 #[test]
 fn union_catalog_per_caller_admission_and_caller_scope() {
     let fixture = Fixture::new();
@@ -755,13 +1124,13 @@ fn tools_search_projects_a_relevant_subset_over_the_connector() {
     // all, with one intent-bearing tool among synthetic inventory noise.
     let mut tools = String::new();
     tools.push_str(&described_tool(
-        "fixture_conversation_delete",
-        "Delete a conversation and all of its messages",
+        "fixture_collection_delete",
+        "Delete a collection and all of its items",
         true,
     ));
     tools.push_str(&described_tool(
-        "fixture_conversation_list",
-        "List every conversation in the workspace",
+        "fixture_collection_list",
+        "List every collection in the workspace",
         false,
     ));
     tools.push_str(&described_tool(
@@ -799,17 +1168,17 @@ version = "0.1.0"
     let found = exchange(
         &mut input,
         &mut output,
-        json!({"jsonrpc":"2.0","id":2,"method":"tools/search","params":{"query":"delete a conversation","limit":3}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/search","params":{"query":"delete a collection","limit":3}}),
     );
-    assert_eq!(found["result"]["query"], "delete a conversation");
+    assert_eq!(found["result"]["query"], "delete a collection");
     assert_eq!(found["result"]["limit"], 3);
     assert_eq!(
         found["result"]["tools"][0]["name"],
-        "fixture_conversation_delete"
+        "fixture_collection_delete"
     );
     assert_eq!(
         found["result"]["matches"][0]["name"],
-        "fixture_conversation_delete"
+        "fixture_collection_delete"
     );
     let returned = found["result"]["tools"].as_array().unwrap();
     assert!(returned.len() <= 3);
@@ -826,11 +1195,11 @@ version = "0.1.0"
     let called = exchange(
         &mut input,
         &mut output,
-        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"fixture_conversation_delete","arguments":{"text":"x"}}}),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"fixture_collection_delete","arguments":{"text":"x"}}}),
     );
     assert_eq!(
         called["result"]["structuredContent"]["request"]["name"],
-        "fixture_conversation_delete"
+        "fixture_collection_delete"
     );
 
     drop(input);
@@ -840,7 +1209,7 @@ version = "0.1.0"
 
 #[test]
 fn top_k_projection_cuts_the_listed_schema_volume_with_100_plus_tools() {
-    // 108 declared tools: five conversation-matching operations, two other
+    // 108 declared tools: five collection-matching operations, two other
     // intent tools and a field of 101 inventory noise. The full catalog is
     // the context cost a cold caller would otherwise pay; the projected list
     // must carry only the relevant schemas while every catalog entry stays
@@ -848,24 +1217,21 @@ fn top_k_projection_cuts_the_listed_schema_volume_with_100_plus_tools() {
     let mut tools = String::new();
     for (name, description) in [
         (
-            "fixture_conversation_delete",
-            "Delete a conversation and all of its messages",
+            "fixture_collection_delete",
+            "Delete a collection and all of its items",
         ),
         (
-            "fixture_conversation_list",
-            "List every conversation in the workspace",
+            "fixture_collection_list",
+            "List every collection in the workspace",
         ),
         (
-            "fixture_conversation_archive",
-            "Archive a conversation for later retrieval",
+            "fixture_collection_archive",
+            "Archive a collection for later retrieval",
         ),
+        ("fixture_collection_export", "Export a collection summary"),
         (
-            "fixture_conversation_export",
-            "Export a conversation transcript",
-        ),
-        (
-            "fixture_conversation_pin",
-            "Pin a conversation to the top of the workspace",
+            "fixture_collection_pin",
+            "Pin a collection to the top of the workspace",
         ),
         ("fixture_email_send", "Send an email message to a recipient"),
         ("fixture_file_read", "Read a local file from disk"),
@@ -916,7 +1282,7 @@ top_k = 5
         &mut input,
         &mut output,
         json!({"jsonrpc":"2.0","id":3,"method":"tools/list",
-               "params":{"query":"delete a conversation","limit":5}}),
+               "params":{"query":"delete a collection","limit":5}}),
     );
     let returned = projected["result"]["tools"].as_array().unwrap();
     assert_eq!(
@@ -924,7 +1290,7 @@ top_k = 5
         5,
         "the configured top_k must bound the projected schemas"
     );
-    assert_eq!(returned[0]["name"], "fixture_conversation_delete");
+    assert_eq!(returned[0]["name"], "fixture_collection_delete");
     assert!(
         returned
             .iter()
@@ -950,7 +1316,7 @@ top_k = 5
     // The projected entry executes normally through the same connector, and
     // an entry omitted from the projection remains callable.
     for (id, name) in [
-        (4_i64, "fixture_conversation_delete"),
+        (4_i64, "fixture_collection_delete"),
         (5_i64, "fixture_inventory_000"),
     ] {
         let called = exchange(
@@ -1293,14 +1659,14 @@ version = "0.1.0"
             r#""fixture""#,
             "",
             "alpha-owned",
-            &described_tool("mesh_probe_alpha", "Probe the mesh surface", false),
+            &described_tool("item_probe_alpha", "Inspect the item", false),
         ),
         beta = marked_service_block(
             "beta",
             r#""fixture""#,
             "",
             "beta-owned",
-            &described_tool("mesh_probe_beta", "Probe the mesh surface", false),
+            &described_tool("item_probe_beta", "Inspect the item", false),
         ),
     )));
     assert_eq!(fixture.lifecycle("start")["state"], "running");
@@ -1312,7 +1678,7 @@ version = "0.1.0"
     let alpha = exchange(
         &mut input,
         &mut output,
-        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"mesh_probe_alpha","arguments":{"text":"x"}}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"item_probe_alpha","arguments":{"text":"x"}}}),
     );
     assert_eq!(
         alpha["result"]["structuredContent"]["marker"],
@@ -1320,18 +1686,18 @@ version = "0.1.0"
     );
     assert_eq!(
         alpha["result"]["structuredContent"]["request"]["name"],
-        "mesh_probe_alpha"
+        "item_probe_alpha"
     );
 
     let beta = exchange(
         &mut input,
         &mut output,
-        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"mesh_probe_beta","arguments":{"text":"y"}}}),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"item_probe_beta","arguments":{"text":"y"}}}),
     );
     assert_eq!(beta["result"]["structuredContent"]["marker"], "beta-owned");
     assert_eq!(
         beta["result"]["structuredContent"]["request"]["name"],
-        "mesh_probe_beta"
+        "item_probe_beta"
     );
     drop(input);
     assert!(connector.wait().unwrap().success());

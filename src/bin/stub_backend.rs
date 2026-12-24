@@ -36,6 +36,35 @@ fn request_envelope(args: &[Value]) -> Option<Value> {
     })
 }
 
+fn record(root: &Path, event: &str) {
+    let mut log = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(root.join(event))
+        .unwrap();
+    writeln!(log, "once").unwrap();
+}
+
+fn catalog(root: &Path) -> String {
+    assert_eq!(
+        env::var("CARGO_PKG_NAME").as_deref(),
+        Ok(env!("CARGO_PKG_NAME"))
+    );
+    assert_eq!(env::var("CARGO_PKG_VERSION").as_deref(), Ok("overridden"));
+    record(root, "discoveries");
+    if root.join("stall").exists() {
+        thread::sleep(Duration::from_secs(10));
+    }
+    fs::read_to_string(root.join("catalog.json")).unwrap()
+}
+
+fn drop_reply(root: Option<&Path>) -> ! {
+    if let Some(root) = root {
+        record(root, "drops");
+    }
+    std::process::exit(0)
+}
+
 fn wait_for_release(root: Option<&Path>) {
     let Some(root) = root else {
         return;
@@ -69,7 +98,7 @@ fn execute(request: &Value, root: Option<&Path>, marker: &str) -> Value {
             // The request was read and the child dies before answering:
             // exactly the post-write failure an effect call must never
             // replay after.
-            "fixture_drop" => std::process::exit(0),
+            "fixture_drop" => drop_reply(root),
             _ => {}
         }
     }
@@ -84,10 +113,29 @@ fn execute(request: &Value, root: Option<&Path>, marker: &str) -> Value {
 
 fn main() -> ExitCode {
     let args = env::args().skip(1).collect::<Vec<_>>();
-    if let [mode, rest @ ..] = args.as_slice()
-        && mode == "--embedded"
-    {
-        return embedded_host::run(rest);
+    if let [mode, rest @ ..] = args.as_slice() {
+        if mode == "--embedded" {
+            return embedded_host::run(rest);
+        }
+        if let [root] = rest
+            && mode.starts_with("--catalog")
+        {
+            let data = catalog(Path::new(root));
+            match mode.as_str() {
+                "--catalog" => println!("{data}"),
+                "--catalog-stdin" => {
+                    let request: Value = serde_json::from_reader(std::io::stdin().lock()).unwrap();
+                    assert_eq!(request, json!({"wrapped":true}));
+                    println!("{{\"data\":{data}}}");
+                }
+                "--catalog-fail" => {
+                    println!("{data}");
+                    return ExitCode::FAILURE;
+                }
+                _ => return ExitCode::FAILURE,
+            }
+            return ExitCode::SUCCESS;
+        }
     }
     let (root, marker) = match args.as_slice() {
         [] => (None, ""),
@@ -120,7 +168,22 @@ fn main() -> ExitCode {
                 } else {
                     request["id"].clone()
                 };
-                json!({"jsonrpc":"2.0","id":id,"result":{"json":request}})
+                let result = match request["method"].as_str() {
+                    Some("fixture.discover") => {
+                        let document =
+                            serde_json::from_str::<Value>(&catalog(root.unwrap())).unwrap();
+                        match &request["params"] {
+                            params if *params == json!({"wrapped":true}) => {
+                                json!({"data":document})
+                            }
+                            params if *params == json!({}) => document,
+                            _ => return ExitCode::FAILURE,
+                        }
+                    }
+                    _ if request["params"]["name"] == "fixture_drop" => drop_reply(root),
+                    _ => json!({"json":request}),
+                };
+                json!({"jsonrpc":"2.0","id":id,"result":result})
             }
             Ok(request) => json!({
                 "protocol": request["protocol"],

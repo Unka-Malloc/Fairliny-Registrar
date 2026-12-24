@@ -84,12 +84,12 @@ fn initialize_negotiates_an_explicit_compatible_revision() {
 
 #[test]
 fn engine_is_parameterized_without_outbound_revision_aliasing() {
-    let subagent = engine("subagent", "2025-06-18");
+    let inbound = engine("inbound", "2025-06-18");
     let outbound = engine("outbound", "2025-11-25");
-    assert_eq!(subagent.definition().protocol_revision, "2025-06-18");
+    assert_eq!(inbound.definition().protocol_revision, "2025-06-18");
     assert_eq!(outbound.definition().protocol_revision, "2025-11-25");
     assert_ne!(
-        subagent.definition().protocol_revision,
+        inbound.definition().protocol_revision,
         outbound.definition().protocol_revision
     );
 }
@@ -195,13 +195,13 @@ struct SearchApp {
 fn search_catalog() -> Vec<Value> {
     vec![
         serde_json::json!({
-            "name":"conversation_delete",
-            "description":"Delete a conversation and all of its messages",
+            "name":"collection_delete",
+            "description":"Delete a collection and all of its items",
             "inputSchema":{"type":"object","additionalProperties":false,"properties":{},"required":[]}
         }),
         serde_json::json!({
-            "name":"conversation_list",
-            "description":"List every conversation in the workspace",
+            "name":"collection_list",
+            "description":"List every collection in the workspace",
             "inputSchema":{"type":"object","additionalProperties":false,"properties":{},"required":[]}
         }),
         serde_json::json!({
@@ -306,7 +306,7 @@ fn tools_search_returns_a_ranked_callable_subset_after_initialize() {
             McpMessage::request(
                 1_i64,
                 "tools/search",
-                Some(object(serde_json::json!({"query":"delete a conversation"}))),
+                Some(object(serde_json::json!({"query":"delete a collection"}))),
             )
             .unwrap(),
         )
@@ -323,7 +323,7 @@ fn tools_search_returns_a_ranked_callable_subset_after_initialize() {
                 2_i64,
                 "tools/search",
                 Some(object(serde_json::json!({
-                    "query":"delete a conversation",
+                    "query":"delete a collection",
                     "limit":2
                 }))),
             )
@@ -331,11 +331,11 @@ fn tools_search_returns_a_ranked_callable_subset_after_initialize() {
         )
         .unwrap()
         .to_value();
-    assert_eq!(found["result"]["query"], "delete a conversation");
+    assert_eq!(found["result"]["query"], "delete a collection");
     assert_eq!(found["result"]["limit"], 2);
     assert_eq!(found["result"]["semanticRerank"], true);
-    assert_eq!(found["result"]["tools"][0]["name"], "conversation_delete");
-    assert_eq!(found["result"]["matches"][0]["name"], "conversation_delete");
+    assert_eq!(found["result"]["tools"][0]["name"], "collection_delete");
+    assert_eq!(found["result"]["matches"][0]["name"], "collection_delete");
     assert!(found["result"]["matches"][0]["score"].as_f64().unwrap() > 0.0);
     assert!(found["result"]["total"].as_u64().unwrap() >= 2);
     let tools = found["result"]["tools"].as_array().unwrap();
@@ -365,7 +365,7 @@ fn tools_search_returns_a_ranked_callable_subset_after_initialize() {
                 4_i64,
                 "tools/call",
                 Some(object(serde_json::json!({
-                    "name":"conversation_delete",
+                    "name":"collection_delete",
                     "arguments":{}
                 }))),
             )
@@ -375,7 +375,7 @@ fn tools_search_returns_a_ranked_callable_subset_after_initialize() {
         .to_value();
     assert_eq!(
         called["result"]["structuredContent"]["tool"],
-        "conversation_delete"
+        "collection_delete"
     );
 }
 
@@ -485,7 +485,7 @@ fn top_k_tools_list_projection_is_opt_in_and_keeps_the_full_list_available() {
             McpMessage::request(
                 2_i64,
                 "tools/list",
-                Some(object(serde_json::json!({"query":"delete a conversation"}))),
+                Some(object(serde_json::json!({"query":"delete a collection"}))),
             )
             .unwrap(),
         )
@@ -532,7 +532,7 @@ fn top_k_tools_list_projection_is_opt_in_and_keeps_the_full_list_available() {
                 3_i64,
                 "tools/list",
                 Some(object(serde_json::json!({
-                    "query":"delete a conversation",
+                    "query":"delete a collection",
                     "limit":1
                 }))),
             )
@@ -541,12 +541,9 @@ fn top_k_tools_list_projection_is_opt_in_and_keeps_the_full_list_available() {
         .unwrap()
         .to_value();
     assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 1);
-    assert_eq!(list["result"]["tools"][0]["name"], "conversation_delete");
+    assert_eq!(list["result"]["tools"][0]["name"], "collection_delete");
     assert_eq!(list["result"]["projection"]["mode"], "top_k");
-    assert_eq!(
-        list["result"]["projection"]["query"],
-        "delete a conversation"
-    );
+    assert_eq!(list["result"]["projection"]["query"], "delete a collection");
     assert_eq!(list["result"]["projection"]["limit"], 1);
     assert_eq!(list["result"]["projection"]["catalogSize"], 4);
     assert_eq!(list["result"]["projection"]["semanticRerank"], true);
@@ -567,7 +564,7 @@ fn top_k_tools_list_projection_is_opt_in_and_keeps_the_full_list_available() {
 
     // A projected entry is complete and callable, and an unprojected entry
     // is still callable because projection only shapes tools/list.
-    for (id, name) in [(5_i64, "conversation_delete"), (6_i64, "email_send")] {
+    for (id, name) in [(5_i64, "collection_delete"), (6_i64, "email_send")] {
         let called = projected
             .handle(
                 &session,
