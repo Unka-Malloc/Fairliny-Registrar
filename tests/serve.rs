@@ -525,12 +525,187 @@ fn stale_discovery_after_an_owned_service_crash_marks_outcomes_and_stops() {
         assert_eq!(refused["error"]["data"]["retryable"], true);
     }
 
-    // The stale lease must not block lifecycle custody: stop recognizes the
-    // dead owner and withdraws the publication.
+    // The stale publication must not block lifecycle custody: stop
+    // recognizes the dead owner and withdraws it.
     assert_eq!(fixture.lifecycle("stop")["state"], "stopped");
     assert!(!fixture.home.join("discovery.json").exists());
     drop(input);
     let _ = connector.wait();
+}
+
+#[test]
+fn generation_revocation_rejects_a_live_tools_call_immediately() {
+    // Two serving generations may race without a file-lock lease: the newer
+    // publication rotates the credential epoch, and the older listener's
+    // lease must close on the very next authenticated request even though
+    // its process and socket are still alive.
+    let fixture = Fixture::new();
+    let mut first = Command::new(FLR)
+        .args(["serve", "--config", fixture.config.to_str().unwrap()])
+        .env("FLR_HOME", &fixture.home)
+        .env("FLR_STUB_DIR", &fixture.stub_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while fixture.lifecycle("status")["state"] != "running" {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "first service did not start"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let first_document: Value =
+        serde_json::from_str(&fs::read_to_string(fixture.home.join("discovery.json")).unwrap())
+            .unwrap();
+    let first_generation = first_document["generation"].as_str().unwrap().to_owned();
+    let first_endpoint = first_document["endpoint"].as_str().unwrap();
+    let first_address = first_endpoint
+        .strip_prefix("http://")
+        .and_then(|rest| rest.strip_suffix("/mcp"))
+        .unwrap()
+        .to_owned();
+    let first_token = first_document["tokens"]["fixture"].as_str().unwrap();
+    let first_bearer = format!("Bearer {first_token}");
+    let host = ("host", first_address.as_str());
+    let authorization = ("authorization", first_bearer.as_str());
+    let json = ("content-type", "application/json");
+    let revision = ("mcp-protocol-version", "2025-06-18");
+    let initialize_body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"raw\",\"version\":\"1\"}}}";
+    let (status, headers) = raw_post(
+        &first_address,
+        &[host, authorization, json, revision],
+        initialize_body,
+    );
+    assert_eq!(status, 200);
+    let session = headers["mcp-session-id"].clone();
+    let session_header = ("mcp-session-id", session.as_str());
+
+    let mut second = Command::new(FLR)
+        .args(["serve", "--config", fixture.config.to_str().unwrap()])
+        .env("FLR_HOME", &fixture.home)
+        .env("FLR_STUB_DIR", &fixture.stub_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let rotated = fs::read_to_string(fixture.home.join("discovery.json"))
+            .ok()
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+            .and_then(|document| document["generation"].as_str().map(str::to_owned))
+            .is_some_and(|generation| generation != first_generation);
+        if rotated {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "second service did not publish"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let call_body = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"fixture_echo\",\"arguments\":{\"text\":\"revoked\"}}}";
+    let (status, _) = raw_post(
+        &first_address,
+        &[host, authorization, json, revision, session_header],
+        call_body,
+    );
+    assert_eq!(
+        status, 401,
+        "the older generation's lease must reject tools/call immediately"
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while first.try_wait().unwrap().is_none() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the revoked generation must retire itself"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    assert_eq!(fixture.lifecycle("stop")["state"], "stopped");
+    for child in [&mut first, &mut second] {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
+#[test]
+fn lease_expiry_rejects_a_live_tools_call_immediately() {
+    // Lease expiry is not a teardown hook or a cached timer check: the next
+    // credential resolution itself fails, so a session that was admitted
+    // before expiry still cannot carry another tools/call afterwards.
+    let fixture = Fixture::new();
+    let mut service = Command::new(FLR)
+        .args(["serve", "--config", fixture.config.to_str().unwrap()])
+        .env("FLR_HOME", &fixture.home)
+        .env("FLR_STUB_DIR", &fixture.stub_dir)
+        .env("FLR_CREDENTIAL_LEASE_SECONDS", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while fixture.lifecycle("status")["state"] != "running" {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "service did not start"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let document: Value =
+        serde_json::from_str(&fs::read_to_string(fixture.home.join("discovery.json")).unwrap())
+            .unwrap();
+    let endpoint = document["endpoint"].as_str().unwrap();
+    let address = endpoint
+        .strip_prefix("http://")
+        .and_then(|rest| rest.strip_suffix("/mcp"))
+        .unwrap();
+    let token = document["tokens"]["fixture"].as_str().unwrap();
+    let bearer = format!("Bearer {token}");
+    let host = ("host", address);
+    let authorization = ("authorization", bearer.as_str());
+    let json = ("content-type", "application/json");
+    let revision = ("mcp-protocol-version", "2025-06-18");
+    let initialize_body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"raw\",\"version\":\"1\"}}}";
+    let (status, headers) = raw_post(
+        address,
+        &[host, authorization, json, revision],
+        initialize_body,
+    );
+    assert_eq!(status, 200);
+    let session = headers["mcp-session-id"].clone();
+    let session_header = ("mcp-session-id", session.as_str());
+
+    std::thread::sleep(Duration::from_millis(1100));
+    let call_body = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"fixture_echo\",\"arguments\":{\"text\":\"expired\"}}}";
+    let (status, _) = raw_post(
+        address,
+        &[host, authorization, json, revision, session_header],
+        call_body,
+    );
+    assert_eq!(
+        status, 401,
+        "the expired lease must reject tools/call immediately"
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while service.try_wait().unwrap().is_none() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the expired generation must retire itself"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    assert_eq!(fixture.lifecycle("stop")["state"], "stopped");
+    let _ = service.kill();
+    let _ = service.wait();
 }
 
 #[test]

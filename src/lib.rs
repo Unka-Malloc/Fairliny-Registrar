@@ -21,7 +21,7 @@
 //!   union catalog in its context first. Hosts can also mount
 //!   [`retrieval_registration`] to serve `text_search`/`text_similarity` to
 //!   their own admitted callers for offline dedup and context selection.
-//! * `transport` + `connector` + `lifecycle` + `private_state` — the
+//! * `transport` + `connector` + `lifecycle` + `credentials` + `state` — the
 //!   authenticated numeric-loopback HTTP service (exact-Host check, Origin
 //!   omission, per-caller ephemeral bearer tokens in owner-only discovery),
 //!   the thin stdio connector bridging a caller process to that service, the
@@ -34,14 +34,13 @@ pub mod application;
 pub mod backend;
 pub mod config;
 pub mod connector;
+mod credentials;
 pub mod lifecycle;
-pub mod private_state;
 pub mod registry;
 pub mod search;
 mod server;
+pub mod state;
 pub mod transport;
-#[cfg(any(windows, test))]
-mod windows_private_state;
 pub mod wire;
 
 /// The documented integration modes, included so the advertised SDK surface
