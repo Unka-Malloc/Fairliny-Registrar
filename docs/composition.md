@@ -1,10 +1,11 @@
 # Composition: one registry, two serving shapes
 
-Fairliny-Registrar is an embedded registration engine, not a server
-directory. A host registers its own named services — CLI-backed tools,
-catalogs, control surfaces — and the engine answers for them: a union
-`tools/list`, ownership-routed `tools/call`, caller allowlists and the
-authenticated loopback boundary.
+Fairliny-Registrar is the controlled internal-capability → MCP service
+boundary, not a server directory. A host registers its own named services —
+CLI-backed tools, in-process handlers, standard MCP subservices, channel
+primitives, catalogs, control surfaces — and the engine answers for them:
+a union `tools/list`, catalog-scoped `tools/search`, ownership-routed
+`tools/call`, caller allowlists and the authenticated loopback boundary.
 
 ## Two serving shapes, one registry
 
@@ -22,9 +23,10 @@ logical surface.
 
 ## What stays generic here
 
-The engine knows registration, catalog union, ownership routing and the
-loopback boundary. It does not know what a tool *means* — host-specific
-tools, admitted callers and child-protocol choices live in declarative
-presets (`presets/`), never in the engine, registry or transport. The
-`Dispatcher` type name survives on purpose: it describes the internal
-ownership routing, not the component's identity.
+The engine knows registration conversion, catalog union, ownership routing,
+invocation accounting and the loopback boundary. It does not know what a
+tool *means* — host-specific tools, admitted callers and child-protocol
+choices live in declarative presets (`presets/`) or host-supplied conversion
+closures, never in the engine, registry or transport. The `Dispatcher` type
+name survives on purpose: it describes the internal ownership routing, not
+the component's identity.

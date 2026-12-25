@@ -12,9 +12,9 @@ serves them directly — no TOML, no child config parsing.
 
 ```rust,no_run
 use fairliny_registrar::{
-    CallerContext, COMPATIBLE_PROTOCOL_REVISIONS, Dispatcher, InProcessBackend,
-    MAX_MCP_FRAME_BYTES, McpServerDefinition, McpServerEngine, PROTOCOL_REVISION,
-    Registration, ToolSpec, serve_stdio,
+    CallerContext, COMPATIBLE_PROTOCOL_REVISIONS, Dispatcher, MAX_MCP_FRAME_BYTES,
+    McpServerDefinition, McpServerEngine, PROTOCOL_REVISION, ToolSpec,
+    in_process_registration, serve_stdio,
 };
 
 fn main() -> anyhow::Result<()> {
@@ -31,16 +31,16 @@ fn main() -> anyhow::Result<()> {
         false, // effect-bearing
     )?];
 
-    let registration = Registration::new(
+    let registration = in_process_registration(
         "my-service",
         "1.0.0",
         tools,
         vec!["my-caller".to_owned()],
-        InProcessBackend::new(|request| {
+        |request| {
             // request.tool, request.arguments, request.caller, request.channel,
             // request.effect, request.cancelled (cooperative cancellation flag)
             Ok(serde_json::json!({"echo": request.arguments}))
-        }),
+        },
     )?;
 
     let dispatcher = Dispatcher::from_registrations(vec![registration])?;
@@ -68,12 +68,29 @@ fn main() -> anyhow::Result<()> {
 }
 ```
 
-- Use `InProcessBackend` when the handler is Rust code in the same process.
+- Use `in_process_registration` (or `Registration::new` with
+  `InProcessBackend`) when the handler is Rust code in the same process.
 - Use `NativeBackend` with a `NativeSpec` when the handler is a child
   program speaking the bounded framed protocol over its own stdio.
+- Use `McpStdioBackend::discover_registration` when the capability already
+  is a standard MCP stdio subservice. Discovery initializes one bounded
+  probe child, reads its complete `tools/list` catalog and converts every
+  entry through `ToolSpec`; an open schema, duplicate name or undeclared
+  control/effect classification reference fails before anything serves.
+  Runtime calls are forwarded as ordinary standard `tools/call` frames.
+- Use `channel_primitive_registration` for a host-owned send/receive pair
+  such as an A4MC-style normalized channel adapter or a test double. The
+  host declares the two complete `ToolSpec`s — names, closed schemas and
+  effect flags — and supplies the two closures; the registrar contributes
+  only routing, admission and accounting, never messenger-platform meaning.
 - `serve_stdio` is the raw engine loop. For the authenticated loopback HTTP
   boundary, hand the same `(McpServerDefinition, Dispatcher)` pair to
   `transport::HttpService::start`.
+
+The conversion inputs share one output contract. Once a registration is
+built, nothing downstream knows whether the capability came from a closure,
+a standard MCP child or a channel primitive: allowlists, collisions, closed
+schemas, effect handling and invocation accounting are the same.
 
 ## 2. `flr serve` sidecar
 
@@ -234,25 +251,24 @@ Compatibility is explicit in both directions:
 - Projection shapes only `tools/list`. Every catalog entry remains callable
   through `tools/call`, whether or not it appeared in a projection.
 
-The retrieval core underneath is generic: `TextIndex` scores any
-caller-supplied text-slice collection — BM25 plus cosine similarity over
-padded character trigrams — so knowledge dedup, code indexing, context
-selection and catalog search share one deterministic, model-free kernel.
-Embedding hosts can mount it for their own admitted callers with
-`retrieval_registration(name, version, callers)`, which declares two
-non-effect tools: `text_search` (`{documents, query, limit?, mode?}` →
-ranked `{index, score}` matches; `mode` is `keyword` or `hybrid`) and
-`text_similarity` (`{left, right}` for one pair, or `{documents}` for the
-whole upper triangle of a ≤64-slice collection). The triangle is ranked by
-descending score and paged with `limit` (≤256 per call) and `offset` —
-a 64-slice collection yields all 2,016 pairs over consecutive pages while
-`total` always reports the full count. Collection sizes and byte
-volumes are bounded in the declared schemas and enforced fail-closed.
+The retrieval core underneath remains a generic library primitive, but the
+MCP boundary uses it only to rank registered tool catalogs. It is not mounted
+as a general caller-supplied document-retrieval service; knowledge dedup,
+code indexing and document collections belong to their owning host surfaces.
+
+## Observability snapshot
+
+Embedding hosts can hand Metera-style probes `Dispatcher::stats_snapshot()`
+(or `Registry::stats_snapshot()`). The serializable
+`REGISTRY_STATS_SCHEMA` (`flr.registry-stats.v1`) value is built from in-memory atomics with no I/O
+or metrics-service dependency. It reports registration/tool cardinality and
+`total`/`admitted`/`refused`/`succeeded`/`failed` invocation counters while
+omitting tokens, caller rosters, attributes, arguments and result payloads.
 
 ## Choosing
 
 | You are...                          | Mode |
 |-------------------------------------|------|
-| A Rust host owning the process      | Embedded SDK (`InProcessBackend` or `NativeBackend`) |
+| A Rust host owning the process      | Embedded SDK (`in_process_registration`, `NativeBackend` or `McpStdioBackend`) |
 | Any host wanting a managed sidecar  | `flr` + `services.toml` |
 | Reusing an existing admitted surface | Copy a preset, adjust callers/backends |

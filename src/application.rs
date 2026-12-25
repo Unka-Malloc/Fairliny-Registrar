@@ -86,6 +86,14 @@ impl Dispatcher {
         self.registry.effect_tools()
     }
 
+    /// The local registry/invocation statistics snapshot. It is synchronous,
+    /// content-minimal and independent of any observability backend, so a
+    /// Metera-style probe can serialize it without joining this crate's
+    /// dependency graph beyond the value itself.
+    pub fn stats_snapshot(&self) -> crate::registry::RegistryStatsSnapshot {
+        self.registry.stats_snapshot()
+    }
+
     /// Control-channel tool names, published in discovery so the connector
     /// reserves admission capacity for the path cancellations ride.
     pub fn control_tools(&self) -> Vec<String> {
