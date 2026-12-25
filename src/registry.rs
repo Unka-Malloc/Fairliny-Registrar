@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// The MCP tool-name grammar the registry enforces on declared tools.
 pub(crate) fn valid_tool_name(value: &str) -> bool {
@@ -303,15 +303,135 @@ impl Registration {
     }
 }
 
+/// The versioned wire shape of the dependency-free registry statistics
+/// snapshot. Probes compare this before interpreting counter fields.
+pub const REGISTRY_STATS_SCHEMA: &str = "flr.registry-stats.v1";
+
+/// Invocation counts exposed to local observability probes. `total` is
+/// derived as admitted + refused when the snapshot is assembled; succeeded
+/// and failed partition the admitted calls whose handler settled.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InvocationCounts {
+    pub total: u64,
+    pub admitted: u64,
+    pub refused: u64,
+    pub succeeded: u64,
+    pub failed: u64,
+}
+
+#[derive(Debug, Default)]
+struct LiveInvocationCounts {
+    admitted: AtomicU64,
+    refused: AtomicU64,
+    succeeded: AtomicU64,
+    failed: AtomicU64,
+}
+
+impl LiveInvocationCounts {
+    fn increment(counter: &AtomicU64) {
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn admit(&self) {
+        Self::increment(&self.admitted);
+    }
+
+    fn refuse(&self) {
+        Self::increment(&self.refused);
+    }
+
+    fn settle(&self, result: &std::result::Result<Value, McpApplicationError>) {
+        match result {
+            Ok(_) => Self::increment(&self.succeeded),
+            Err(_) => Self::increment(&self.failed),
+        }
+    }
+
+    fn snapshot(&self) -> InvocationCounts {
+        let admitted = self.admitted.load(Ordering::Relaxed);
+        let refused = self.refused.load(Ordering::Relaxed);
+        InvocationCounts {
+            total: admitted + refused,
+            admitted,
+            refused,
+            succeeded: self.succeeded.load(Ordering::Relaxed),
+            failed: self.failed.load(Ordering::Relaxed),
+        }
+    }
+}
+
+fn combine_counts(left: &InvocationCounts, right: &InvocationCounts) -> InvocationCounts {
+    InvocationCounts {
+        total: left.total + right.total,
+        admitted: left.admitted + right.admitted,
+        refused: left.refused + right.refused,
+        succeeded: left.succeeded + right.succeeded,
+        failed: left.failed + right.failed,
+    }
+}
+
+/// One tool's registry-visible identity and invocation counters. The
+/// snapshot intentionally carries no arguments, caller attributes or result
+/// payloads: it is safe for a local probe to collect without gaining access
+/// to caller traffic.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolStatsSnapshot {
+    pub name: String,
+    pub control: bool,
+    pub effect: bool,
+    pub invocations: InvocationCounts,
+}
+
+/// One registration's static registry facts plus aggregate counters.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RegistrationStatsSnapshot {
+    pub name: String,
+    pub version: String,
+    pub caller_count: usize,
+    pub tool_count: usize,
+    pub invocations: InvocationCounts,
+    pub tools: Vec<ToolStatsSnapshot>,
+}
+
+/// Whole-registry totals a Metera-style probe can collect without a metrics
+/// dependency, a network service or access to backend state.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RegistryStatsTotals {
+    pub registration_count: usize,
+    pub tool_count: usize,
+    pub caller_count: usize,
+    pub control_tool_count: usize,
+    pub effect_tool_count: usize,
+    pub invocations: InvocationCounts,
+}
+
+/// A dependency-free, content-minimal snapshot of the registry and its
+/// invocation counters. It is assembled synchronously from atomic in-memory
+/// state; absence of a timestamp is deliberate, so the collector owns the
+/// observation time and repeated reads differ only when counts change.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RegistryStatsSnapshot {
+    pub schema_version: String,
+    pub registrations: Vec<RegistrationStatsSnapshot>,
+    pub totals: RegistryStatsTotals,
+}
+
 /// The built registration set: union catalog, routing table, capability set.
 pub struct Registry {
     registrations: Vec<Registration>,
     catalog: Vec<Value>,
-    routes: HashMap<String, (usize, usize)>,
+    routes: HashMap<String, (usize, usize, usize)>,
     callers: BTreeSet<String>,
     control_limit: usize,
     effect_tools: BTreeSet<String>,
     control_tools: BTreeSet<String>,
+    invocation_stats: Vec<LiveInvocationCounts>,
+    unrouted_refusals: AtomicU64,
 }
 
 impl Registry {
@@ -327,15 +447,18 @@ impl Registry {
         let mut control_limit = 0_usize;
         let mut effect_tools = BTreeSet::new();
         let mut control_tools = BTreeSet::new();
+        let mut invocation_stats = Vec::new();
         for (service, registration) in registrations.iter().enumerate() {
             callers.extend(registration.callers.iter().cloned());
             if registration.control_session_reserved() {
                 control_limit += 1;
             }
             for (tool, spec) in registration.tools.iter().enumerate() {
+                let stats_index = invocation_stats.len();
+                invocation_stats.push(LiveInvocationCounts::default());
                 ensure!(
                     routes
-                        .insert(spec.name().to_owned(), (service, tool))
+                        .insert(spec.name().to_owned(), (service, tool, stats_index))
                         .is_none(),
                     "flr_tool_name_collision"
                 );
@@ -356,6 +479,8 @@ impl Registry {
             control_limit: control_limit.max(1),
             effect_tools,
             control_tools,
+            invocation_stats,
+            unrouted_refusals: AtomicU64::new(0),
         })
     }
 
@@ -408,11 +533,77 @@ impl Registry {
     }
 
     fn route(&self, name: &str) -> Option<(&Registration, &ToolSpec)> {
-        let (service, tool) = self.routes.get(name)?;
+        let (registration, spec, _) = self.route_with_stats(name)?;
+        Some((registration, spec))
+    }
+
+    fn route_with_stats(
+        &self,
+        name: &str,
+    ) -> Option<(&Registration, &ToolSpec, &LiveInvocationCounts)> {
+        let (service, tool, stats_index) = self.routes.get(name)?;
         Some((
             &self.registrations[*service],
             &self.registrations[*service].tools[*tool],
+            &self.invocation_stats[*stats_index],
         ))
+    }
+
+    /// Assemble the local registry/invocation snapshot for observability
+    /// probes. This method performs no I/O and uses no metrics service or
+    /// probe-specific dependency: counters are atomics collected into a
+    /// serializable, content-minimal value. Caller identities are reported
+    /// only as cardinality because the probe needs configuration shape, not
+    /// a roster of principals.
+    pub fn stats_snapshot(&self) -> RegistryStatsSnapshot {
+        let mut cursor = 0_usize;
+        let mut totals = InvocationCounts::default();
+        let registrations = self
+            .registrations
+            .iter()
+            .map(|registration| {
+                let mut aggregate = InvocationCounts::default();
+                let tools = registration
+                    .tools
+                    .iter()
+                    .map(|spec| {
+                        let invocations = self.invocation_stats[cursor].snapshot();
+                        cursor += 1;
+                        aggregate = combine_counts(&aggregate, &invocations);
+                        ToolStatsSnapshot {
+                            name: spec.name().to_owned(),
+                            control: spec.control(),
+                            effect: spec.effect(),
+                            invocations,
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                totals = combine_counts(&totals, &aggregate);
+                RegistrationStatsSnapshot {
+                    name: registration.name().to_owned(),
+                    version: registration.version().to_owned(),
+                    caller_count: registration.callers().len(),
+                    tool_count: registration.tools.len(),
+                    invocations: aggregate,
+                    tools,
+                }
+            })
+            .collect::<Vec<_>>();
+        let unrouted = self.unrouted_refusals.load(Ordering::Relaxed);
+        totals.refused += unrouted;
+        totals.total += unrouted;
+        RegistryStatsSnapshot {
+            schema_version: REGISTRY_STATS_SCHEMA.to_owned(),
+            registrations,
+            totals: RegistryStatsTotals {
+                registration_count: self.registrations.len(),
+                tool_count: self.catalog.len(),
+                caller_count: self.callers.len(),
+                control_tool_count: self.control_tools.len(),
+                effect_tool_count: self.effect_tools.len(),
+                invocations: totals,
+            },
+        }
     }
 
     /// Closed-schema validation for `tools/call` — the same admission the
@@ -440,19 +631,22 @@ impl Registry {
         name: &str,
         arguments: &Map<String, Value>,
     ) -> std::result::Result<Value, McpApplicationError> {
-        let Some((registration, spec)) = self.route(name) else {
+        let Some((registration, spec, stats)) = self.route_with_stats(name) else {
+            self.unrouted_refusals.fetch_add(1, Ordering::Relaxed);
             return Err(McpApplicationError::permanent(
                 "remote_operation_not_allowed",
                 "admission",
             ));
         };
         if !context.caller.authenticated || !registration.admits(&context.caller.provider_id) {
+            stats.refuse();
             return Err(McpApplicationError::permanent(
                 "remote_operation_not_allowed",
                 "admission",
             ));
         }
-        registration.handler.call(&ToolRequest {
+        stats.admit();
+        let result = registration.handler.call(&ToolRequest {
             tool: spec.name(),
             arguments,
             caller: context.caller,
@@ -463,7 +657,9 @@ impl Registry {
             },
             effect: spec.effect(),
             cancelled: context.cancelled,
-        })
+        });
+        stats.settle(&result);
+        result
     }
 }
 
@@ -791,5 +987,103 @@ mod tests {
             );
             assert!(reserved_context_attribute(reserved));
         }
+    }
+    struct AlwaysFails;
+    impl ToolHandler for AlwaysFails {
+        fn call(
+            &self,
+            _request: &ToolRequest<'_>,
+        ) -> std::result::Result<Value, McpApplicationError> {
+            Err(McpApplicationError::retryable("fixture_failure", "backend"))
+        }
+    }
+
+    fn call(
+        registry: &Registry,
+        provider: &str,
+        authenticated: bool,
+        tool: &str,
+    ) -> std::result::Result<Value, McpApplicationError> {
+        let caller = CallerContext {
+            provider_id: provider.to_owned(),
+            attributes: BTreeMap::new(),
+            authenticated,
+        };
+        registry.call_tool(
+            McpToolCallContext {
+                caller: &caller,
+                cancelled: Arc::new(AtomicBool::new(false)),
+            },
+            tool,
+            &Map::new(),
+        )
+    }
+
+    #[test]
+    fn stats_snapshot_counts_success_failure_and_fail_closed_refusals() {
+        let alpha = registration(
+            "alpha",
+            vec![
+                tool("ordinary", false, false),
+                tool("control_ping", true, true),
+            ],
+            &["codex"],
+        );
+        let beta = Registration::new(
+            "beta",
+            "2",
+            vec![tool("failing", false, false)],
+            vec!["cursor".to_owned()],
+            AlwaysFails,
+        )
+        .unwrap();
+        let registry = Registry::new(vec![alpha, beta]).unwrap();
+        let initial = registry.stats_snapshot();
+        assert_eq!(initial.schema_version, REGISTRY_STATS_SCHEMA);
+        assert_eq!(initial.totals.registration_count, 2);
+        assert_eq!(initial.totals.tool_count, 3);
+        assert_eq!(initial.totals.caller_count, 2);
+        assert_eq!(initial.totals.invocations.total, 0);
+
+        assert!(call(&registry, "codex", true, "ordinary").is_ok());
+        assert!(call(&registry, "codex", true, "missing").is_err());
+        assert!(call(&registry, "cursor", true, "ordinary").is_err());
+        assert!(call(&registry, "codex", false, "ordinary").is_err());
+        assert!(call(&registry, "cursor", true, "failing").is_err());
+
+        let snapshot = registry.stats_snapshot();
+        let alpha_snapshot = &snapshot.registrations[0];
+        assert_eq!(alpha_snapshot.name, "alpha");
+        assert_eq!(alpha_snapshot.version, "1");
+        assert_eq!(alpha_snapshot.caller_count, 1);
+        assert_eq!(alpha_snapshot.tool_count, 2);
+        assert_eq!(alpha_snapshot.invocations.total, 3);
+        assert_eq!(alpha_snapshot.invocations.admitted, 1);
+        assert_eq!(alpha_snapshot.invocations.refused, 2);
+        assert_eq!(alpha_snapshot.invocations.succeeded, 1);
+        assert_eq!(alpha_snapshot.invocations.failed, 0);
+        assert_eq!(alpha_snapshot.tools[0].name, "ordinary");
+        assert!(!alpha_snapshot.tools[0].control);
+        assert!(!alpha_snapshot.tools[0].effect);
+        assert_eq!(alpha_snapshot.tools[1].name, "control_ping");
+        assert!(alpha_snapshot.tools[1].control);
+        assert!(alpha_snapshot.tools[1].effect);
+
+        let beta_snapshot = &snapshot.registrations[1];
+        assert_eq!(beta_snapshot.invocations.admitted, 1);
+        assert_eq!(beta_snapshot.invocations.failed, 1);
+        assert_eq!(snapshot.totals.invocations.total, 5);
+        assert_eq!(snapshot.totals.invocations.admitted, 2);
+        assert_eq!(snapshot.totals.invocations.refused, 3);
+        assert_eq!(snapshot.totals.invocations.succeeded, 1);
+        assert_eq!(snapshot.totals.invocations.failed, 1);
+
+        let serialized = serde_json::to_value(&snapshot).unwrap();
+        assert_eq!(serialized["schemaVersion"], REGISTRY_STATS_SCHEMA);
+        assert_eq!(serialized["totals"]["registrationCount"], 2);
+        assert_eq!(serialized["totals"]["invocations"]["total"], 5);
+        // The probe-facing snapshot is content-minimal: no principal roster,
+        // no caller attributes and no tool arguments cross into telemetry.
+        assert!(serialized["registrations"][0].get("callers").is_none());
     }
 }

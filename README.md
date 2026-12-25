@@ -1,14 +1,18 @@
 # Fairliny-Registrar
 
-A generic, registration-based MCP service dispatcher. Any host registers
+A controlled internal-capability → MCP service boundary. A host registers
 named tool services — an ordered catalog of closed input schemas plus a
 handler backend — and the dispatcher serves their union catalog over
 authenticated MCP: stdio for embedding, numeric-loopback HTTP for local
 callers behind per-caller ephemeral bearer tokens.
 
 The machinery is a service-neutral dispatcher core, generalized so it
-carries no host or agent semantics of its own. `flr` is the standalone
-binary that serves declaratively-registered services from a TOML file.
+carries no host or agent semantics of its own. Internal Rust handlers,
+standard MCP stdio subservices and host channel primitives all converge on
+the same registration contract. `flr` is the standalone binary that serves
+declaratively-registered services from a TOML file. See
+[docs/POSITIONING.md](docs/POSITIONING.md) for the boundary contract and
+non-goals.
 
 ```text
 flr serve --config services.toml [--home <dir>]   # foreground
@@ -43,24 +47,34 @@ flr connector --caller <provider>                 # stdio bridge for a caller
   catalog, and every omitted entry remains callable. 100+ mounted tools can
   therefore cost a handful of schemas at cold start instead of the whole
   union.
-- **Generic text retrieval** — the same core is a business-free primitive:
-  `TextIndex` scores any caller-supplied text-slice collection with BM25
-  plus a lightweight semantic layer (cosine over padded character
-  trigrams — `deletion` ≈ `delete` across inflections and scripts, no
-  model, no dictionary), and `similarity`/`semantic_similarity` score
-  pairs for deduplication. `retrieval_registration(name, version,
-  callers)` mounts it as an ordinary registration — `text_search` ranks
-  a per-call `documents` collection (`keyword` or `hybrid` mode),
-  `text_similarity` scores a `left`/`right` pair or the ranked pair
-  triangle of a ≤64-slice collection, paged with `limit`/`offset` —
-  pure functions over the call payload, bounded and non-effect, admitted
-  under the host's own caller allowlist.
+- **Capability conversion** — `in_process_registration` exposes an
+  in-process Rust handler as a controlled registration;
+  `McpStdioBackend::discover_registration` initializes a standard MCP stdio
+  subservice, validates its discovered closed catalog and forwards
+  `tools/call`; `channel_primitive_registration` converts host-owned
+  send/receive primitives (for example an A4MC-style normalized channel
+  adapter or test double) into two admitted tools while the host keeps the
+  channel semantics. Every path converges on the same collision, schema,
+  allowlist and effect rules.
+- **Catalog-scoped MCP retrieval** — at the service boundary, retrieval is
+  `tools/search` and projection over registered tools. The former generic
+  `text_search`/`text_similarity` document-retrieval tool binding is not
+  part of this boundary.
+- **Dependency-free stats snapshot** — `Registry::stats_snapshot()` and
+  `Dispatcher::stats_snapshot()` return serializable
+  `REGISTRY_STATS_SCHEMA` (`flr.registry-stats.v1`) data assembled from in-memory atomics: registration
+  shape plus per-tool/per-registration/registry `total`, `admitted`,
+  `refused`, `succeeded` and `failed` invocation counts. It performs no I/O
+  and carries no tokens, caller rosters, attributes, arguments or results,
+  so a Metera-style probe can collect it without a metrics-service
+  dependency.
 - **Collision = startup error** — two registrations declaring the same tool
   name refuse the whole config before anything serves. Never first-come-wins.
 - **Backends** — `NativeBackend` pools child processes speaking a bounded
   newline-framed JSON protocol (`NativeSpec.program + args`, `{request}`
   placeholder in `invoke`, separate control pool); `InProcessBackend` takes a
-  Rust trait-object handler for embedding hosts.
+  Rust trait-object handler for embedding hosts; `McpStdioBackend` pools
+  standards-speaking MCP stdio subservice sessions.
 - **Callers** — each admitted caller gets a fresh bearer token per service
   generation, published through owner-only private discovery; the connector
   reads it and bridges the caller's stdio frames to the loopback service.
@@ -95,13 +109,15 @@ flr connector --caller <provider>                 # stdio bridge for a caller
 src/wire.rs            JSON-RPC/MCP framing, stdio lines, HTTP bodies
 src/server.rs          the service-neutral engine: initialize, tools/list,
                        tools/search, tools/call, cancellation, bounded frames
-src/search.rs          generic BM25 + trigram-semantic retrieval core;
-                       ToolSearchIndex adapter for tools/search, Top-K
-                       projection and the host-mountable
-                       text_search/text_similarity tools
+src/search.rs          local BM25 + trigram-semantic retrieval core and the
+                       catalog-scoped ToolSearchIndex/projection adapters
 src/registry.rs        Registration/Registry/ToolSpec/CallerContext/Channel
+                       plus the dependency-free invocation-stats snapshot
 src/application.rs     Dispatcher = McpApplication over the Registry
-src/backend/           NativeBackend (pooled child) + InProcessBackend
+src/capability.rs      explicit conversion helpers for Rust handlers and
+                       host channel send/receive primitives
+src/backend/           NativeBackend (pooled framed child), InProcessBackend
+                       and McpStdioBackend (standard MCP stdio subservice)
 src/transport.rs       authenticated loopback HTTP + discovery + health
 src/credentials.rs     credential-lease kinds, handoff intake and validation
 src/state.rs           owner-only state-root and discovery-file publication
@@ -109,10 +125,13 @@ src/lifecycle.rs       serve/service start|stop|status|reload custody
 src/connector.rs       stdio→HTTP caller bridge
 src/config.rs          services.toml composition root
 src/bin/flr.rs        the binary
-src/bin/stub_backend.rs  synthetic framed-protocol fixture for tests
+src/bin/stub_backend.rs  synthetic framed + standard-MCP fixture for tests
 presets/               declarative service files (incl. subagents)
+docs/POSITIONING.md    boundary, conversion inputs, stats contract, non-goals
 docs/integration-modes.md
 skills/                sdk + sidecar host skills
+tests/conversion.rs    end-to-end conversion proof: Rust handler, standard
+                       MCP subservice and mock A4MC-style channel primitives
 tests/serve.rs         end-to-end contract proof over the stub backend
 ```
 

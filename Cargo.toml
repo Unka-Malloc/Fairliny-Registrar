@@ -5,7 +5,7 @@ edition = "2024"
 rust-version = "1.95.0"
 license = "AGPL-3.0-or-later"
 repository = "https://github.com/Unka-Malloc/Fairliny-Registrar"
-description = "Registration-based MCP service dispatcher: hosts declare tool services once, callers reach them over authenticated MCP on stdio and loopback HTTP."
+description = "Controlled internal-capability to MCP service boundary: registrations converge on authenticated MCP over stdio and loopback HTTP."
 keywords = ["mcp", "json-rpc", "dispatcher", "agent", "loopback"]
 categories = ["network-programming", "api-bindings"]
 
