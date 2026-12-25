@@ -1,12 +1,16 @@
 //! Independently owned authenticated loopback Streamable HTTP MCP service.
 //!
 //! Admission happens before any effect: exact numeric-loopback Host, no
-//! browser Origin, then the bearer client identity. Per-caller ephemeral
-//! tokens live only in the owner-only discovery document; sessions, tool
-//! workers and control calls are all bounded.
+//! browser Origin, then the bearer client identity. Caller, control and
+//! peer-proof credentials resolve through a process-bound `credential-lease`
+//! on every request; owner-only discovery is only their publication channel.
+//! Sessions, tool workers and control calls are all bounded.
 
-use crate::private_state;
+use crate::credentials::{
+    LoopbackCredentialKind, LoopbackCredentials, configured_lease_duration, mint_handoff,
+};
 use crate::registry::{CallerContext, ContextField, valid_caller_id, valid_tool_name};
+use crate::state;
 use crate::{
     Dispatcher, McpMessage, McpRequestId, McpServerDefinition, McpServerEngine, McpSessionState,
     decode_http_body, encode_http_body,
@@ -24,6 +28,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+use zeroize::{Zeroize, Zeroizing};
 
 const DISCOVERY_SCHEMA: &str = "flr.discovery.v1";
 const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
@@ -93,6 +98,25 @@ impl PartialEq for ConnectorDiscovery {
     }
 }
 
+impl Drop for DiscoveryDocument {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        for token in self.tokens.values_mut() {
+            token.zeroize();
+        }
+        self.control_token.zeroize();
+        self.peer_key.zeroize();
+    }
+}
+
+impl Drop for ConnectorDiscovery {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.bearer_token.zeroize();
+        self.peer_key.zeroize();
+    }
+}
+
 /// The supervised loopback service: owns the listener thread, the published
 /// discovery document and the stop flag. Dropping it stops the listener,
 /// drains in-flight connections and removes only the discovery generation it
@@ -103,7 +127,8 @@ pub struct HttpService {
     discovery_path: PathBuf,
     pub(crate) generation: String,
     address: SocketAddr,
-    probe_identity: ConnectorDiscovery,
+    credentials: Arc<LoopbackCredentials>,
+    probe_caller: String,
     probe_definition: McpServerDefinition,
     probe_catalog: Vec<String>,
     /// Test-only handle on the reaper's TTL so a test can expire a session
@@ -120,19 +145,21 @@ impl HttpService {
         definition: McpServerDefinition,
         context_fields: Vec<ContextField>,
     ) -> Result<Self> {
-        Self::start_declared(application, definition, context_fields, |_, _| Ok(()))
+        let generation = uuid::Uuid::new_v4().to_string();
+        let callers = application.caller_providers();
+        let handoff = mint_handoff(&callers, &generation, configured_lease_duration()?)?;
+        Self::start_with_handoff(application, definition, context_fields, generation, handoff)
     }
 
-    /// `start` with the caller's holder declaration completed inside the
-    /// startup window: `declare` runs once the endpoint exists but
-    /// before discovery is written or the listener answers, so a
-    /// declaration that fails is a startup failure — never a service
-    /// that already published and answered and then tore itself down.
-    pub(crate) fn start_declared(
+    /// Start with a credential handoff issued by the lifecycle's custody
+    /// side. The serving runtime rebuilds its process-bound lease from the
+    /// handoff; it never mints or stores a parallel token set of its own.
+    pub(crate) fn start_with_handoff(
         application: Dispatcher,
         definition: McpServerDefinition,
         context_fields: Vec<ContextField>,
-        declare: impl FnOnce(&str, &str) -> Result<()>,
+        generation: String,
+        handoff: credential_lease::CredentialHandoff<LoopbackCredentialKind>,
     ) -> Result<Self> {
         // The listener blocks in accept: an idle service spends nothing on
         // wakeups. Stopping injects one wake connection, and the drain is
@@ -151,44 +178,29 @@ impl HttpService {
         let probe_definition = definition.clone();
         let probe_catalog = application.catalog_names();
         let engine = McpServerEngine::new(definition, application.clone())?;
-        let generation = uuid::Uuid::new_v4().simple().to_string();
         let endpoint = format!("http://{address}/mcp");
-        // The token map is the capability set made concrete: exactly the
-        // callers the registry admits. Publishing it here also lets the
-        // connector distinguish "this caller has no seat" from "the service
-        // is unreachable", without consulting a list of its own.
-        let control_token = format!(
-            "{}{}",
-            uuid::Uuid::new_v4().simple(),
-            uuid::Uuid::new_v4().simple()
-        );
-        // The peer key the service alone holds: proof of it gates every
-        // connection before Bearer material crosses the wire.
-        let peer_key = format!(
-            "{}{}",
-            uuid::Uuid::new_v4().simple(),
-            uuid::Uuid::new_v4().simple()
-        );
-        let tokens = application
-            .caller_providers()
-            .into_iter()
-            .map(|provider| {
-                (
-                    provider,
-                    format!(
-                        "{}{}",
-                        uuid::Uuid::new_v4().simple(),
-                        uuid::Uuid::new_v4().simple()
-                    ),
-                )
-            })
-            .collect::<HashMap<_, _>>();
+        let callers = application.caller_providers();
         let discovery_path = discovery_path()?;
-        // The last fallible step before publication: the caller's
-        // declaration must land while neither a document nor an answer
-        // can name this generation.
-        declare(&generation, &endpoint)?;
-        write_discovery(
+        // Starting a generation rotates the published epoch before the new
+        // handoff is projected. A previous runtime's lease therefore fails
+        // its next resolution even while this generation is still starting.
+        let _ = fs::remove_file(&discovery_path);
+        let credentials = Arc::new(LoopbackCredentials::from_handoff(
+            handoff,
+            callers,
+            discovery_path.clone(),
+        )?);
+        // The token map is the capability set made concrete: exactly the
+        // callers the registry admits. Every value is a projection resolved
+        // from the credential lease rather than a parallel transport-owned
+        // token inventory.
+        let mut tokens = credentials
+            .published_caller_tokens()?
+            .into_iter()
+            .collect::<HashMap<_, _>>();
+        let mut control_token = credentials.published_secret(LoopbackCredentialKind::Control)?;
+        let mut peer_key = credentials.published_secret(LoopbackCredentialKind::Peer)?;
+        let published = write_discovery(
             &discovery_path,
             &DiscoveryDocument {
                 schema_version: DISCOVERY_SCHEMA.to_owned(),
@@ -201,28 +213,46 @@ impl HttpService {
                 control_tools: application.control_tools(),
                 peer_key: peer_key.clone(),
             },
-        )?;
-        let probe_identity = ConnectorDiscovery {
-            endpoint,
-            bearer_token: tokens
-                .keys()
-                .min()
-                .and_then(|provider| tokens.get(provider))
-                .cloned()
-                .ok_or_else(|| anyhow!("flr_unavailable"))?,
-            context_headers: Vec::new(),
-            effect_tools: Vec::new(),
-            control_tools: Vec::new(),
-            peer_key: peer_key.clone(),
-        };
+        );
+        // Publication clones are the wire copy; the startup projections do
+        // not become a second plaintext inventory in process memory.
+        for token in tokens.values_mut() {
+            token.zeroize();
+        }
+        control_token.zeroize();
+        peer_key.zeroize();
+        published?;
+        credentials.publication_observed();
+        let probe_caller = tokens
+            .keys()
+            .min()
+            .cloned()
+            .ok_or_else(|| anyhow!("flr_unavailable"))?;
         let signals = Arc::new(ServiceSignals::default());
+        // Authentication itself fails closed on the first expired or revoked
+        // resolution. This monitor is only lifecycle custody: once that
+        // terminal state has persisted past a short response window, stop
+        // accepting new work so a superseded generation cannot linger as an
+        // unreachable process. The window keeps the immediately observable
+        // 401 contract intact while the accept loop drains in-flight work.
+        let monitor_credentials = Arc::clone(&credentials);
+        let monitor_signals = Arc::clone(&signals);
+        if thread::Builder::new()
+            .name("flr-credential-lease".to_owned())
+            .spawn(move || {
+                monitor_credential_lease(monitor_credentials, monitor_signals, address);
+            })
+            .is_err()
+        {
+            signals.request_stop();
+            cleanup_discovery_generation(&discovery_path, &generation);
+            return Err(anyhow!("flr_unavailable"));
+        }
         let session_idle_ttl = Arc::new(AtomicU64::new(SESSION_IDLE_TTL.as_millis() as u64));
         let service = Arc::new(ServiceState {
             application,
             engine,
-            tokens,
-            control_token,
-            peer_key,
+            credentials: Arc::clone(&credentials),
             context_fields,
             signals: Arc::clone(&signals),
             sessions: Mutex::new(HashMap::new()),
@@ -248,19 +278,13 @@ impl HttpService {
             discovery_path,
             generation,
             address,
-            probe_identity,
+            credentials,
+            probe_caller,
             probe_definition,
             probe_catalog,
             #[cfg(test)]
             session_idle_ttl,
         })
-    }
-
-    /// The endpoint this generation published — what the service lease
-    /// record binds the holder to.
-    #[cfg(test)]
-    pub(crate) fn endpoint(&self) -> &str {
-        &self.probe_identity.endpoint
     }
 
     /// Test-only lever: shrink the reaper's TTL so a test can expire a live
@@ -289,12 +313,36 @@ impl HttpService {
             && self.address.ip().is_loopback()
     }
 
+    /// Project a short-lived probe identity from the credential lease. The
+    /// service does not keep a parallel bearer or peer key merely so health
+    /// checks can run: expiry and revocation apply to the probe exactly as
+    /// they apply to caller traffic.
+    fn probe_identity(&self) -> Option<ConnectorDiscovery> {
+        let bearer_token = self
+            .credentials
+            .published_caller_token(&self.probe_caller)
+            .ok()?;
+        let peer_key = self.credentials.peer_key().ok()?;
+        let peer_key = peer_key.expose_utf8().ok()?.to_owned();
+        Some(ConnectorDiscovery {
+            endpoint: format!("http://{}/mcp", self.address),
+            bearer_token,
+            context_headers: Vec::new(),
+            effect_tools: Vec::new(),
+            control_tools: Vec::new(),
+            peer_key,
+        })
+    }
+
     /// Health is the real contract, not thread liveness: one authenticated
     /// initialize plus the exact ordered union catalog. The probe identity
     /// never leaves the process and the probe session is closed afterwards.
     /// The probe speaks the served definition's own revision and frame
     /// bound, so a host-built definition is probed on its own terms.
     pub fn health_probe(&self) -> bool {
+        let Some(identity) = self.probe_identity() else {
+            return false;
+        };
         let definition = &self.probe_definition;
         let initialize = McpMessage::request(
             McpRequestId::from(1_i64),
@@ -316,19 +364,14 @@ impl HttpService {
         let Ok(body) = encode_http_body(&initialize, definition.max_message_bytes) else {
             return false;
         };
-        let Ok((status, session, response)) =
-            health_exchange(&self.probe_identity, None, &body, definition)
+        let Ok((status, session, response)) = health_exchange(&identity, None, &body, definition)
         else {
             return false;
         };
         let session = session.filter(|session| !session.is_empty());
         if status != 200 {
             if let Some(session) = session.as_deref() {
-                let _ = connector_close_session(
-                    &self.probe_identity,
-                    session,
-                    definition.protocol_revision,
-                );
+                let _ = connector_close_session(&identity, session, definition.protocol_revision);
             }
             return false;
         }
@@ -362,7 +405,7 @@ impl HttpService {
             let Ok(body) = encode_http_body(&list, definition.max_message_bytes) else {
                 return false;
             };
-            let listed = health_exchange(&self.probe_identity, Some(&session), &body, definition)
+            let listed = health_exchange(&identity, Some(&session), &body, definition)
                 .ok()
                 .and_then(|(status, returned, response)| {
                     (status == 200 && returned.as_deref() == Some(session.as_str()))
@@ -390,8 +433,7 @@ impl HttpService {
             })
         })();
         let closed =
-            connector_close_session(&self.probe_identity, &session, definition.protocol_revision)
-                .is_ok();
+            connector_close_session(&identity, &session, definition.protocol_revision).is_ok();
         healthy && closed
     }
 }
@@ -422,10 +464,9 @@ impl Drop for HttpService {
 struct ServiceState {
     application: Dispatcher,
     engine: McpServerEngine<Dispatcher>,
-    control_token: String,
-    /// The per-generation key the `/control/peer` challenge answers with.
-    peer_key: String,
-    tokens: HashMap<String, String>,
+    /// The process-bound credential lease every authentication decision
+    /// resolves through. No parallel bearer, control or peer secret lives here.
+    credentials: Arc<LoopbackCredentials>,
     context_fields: Vec<ContextField>,
     signals: Arc<ServiceSignals>,
     sessions: Mutex<HashMap<String, ServerSession>>,
@@ -509,6 +550,32 @@ impl ServiceSignals {
                 .wait(flags)
                 .unwrap_or_else(|poison| poison.into_inner());
         }
+    }
+}
+
+/// Watch the process-bound lease and retire the listener after a terminal
+/// expiry/revocation has persisted. Authentication never depends on this
+/// sweep — each request resolves the lease itself — so the delay here only
+/// controls process cleanup, never how long credentials remain valid.
+fn monitor_credential_lease(
+    credentials: Arc<LoopbackCredentials>,
+    signals: Arc<ServiceSignals>,
+    address: SocketAddr,
+) {
+    let grace = Duration::from_secs(1);
+    let mut invalid_since = None;
+    while !signals.stop_requested() {
+        if credentials.peer_key().is_err() {
+            let since = invalid_since.get_or_insert_with(Instant::now);
+            if since.elapsed() >= grace {
+                signals.request_stop();
+                wake_listener(address);
+                return;
+            }
+        } else {
+            invalid_since = None;
+        }
+        thread::sleep(Duration::from_millis(25));
     }
 }
 
@@ -755,7 +822,13 @@ fn handle_connection(
             if !lowercase_hex(challenge, 32) {
                 return write_http(&mut stream, 400, &[], b"");
             }
-            let proof = peer_proof(&service.peer_key, challenge);
+            let Ok(peer_key) = service.credentials.peer_key() else {
+                return write_http(&mut stream, 401, &[], b"");
+            };
+            let Ok(peer_key) = peer_key.expose_utf8() else {
+                return write_http(&mut stream, 401, &[], b"");
+            };
+            let proof = peer_proof(peer_key, challenge);
             let hold = keep_alive_open
                 && request
                     .headers
@@ -805,7 +878,7 @@ fn dispatch_authenticated(
         if request.method != "POST" || !request.body.is_empty() {
             return write_http(stream, 400, &[], b"");
         }
-        if !constant_time_eq(token, &service.control_token) {
+        if !service.credentials.control_matches(token) {
             return write_http(stream, 401, &[], b"");
         }
         service.signals.request_stop();
@@ -825,11 +898,7 @@ fn dispatch_authenticated(
     }) {
         return write_http(stream, 400, &[], b"");
     }
-    let Some(provider) = service
-        .tokens
-        .iter()
-        .find_map(|(provider, expected)| (constant_time_eq(token, expected)).then_some(provider))
-    else {
+    let Some(provider) = service.credentials.authenticate_caller(token) else {
         return write_http(stream, 401, &[], b"");
     };
     if request.method == "GET" && request.path == "/health" {
@@ -860,7 +929,7 @@ fn dispatch_authenticated(
         reap_idle_sessions(&mut sessions, Instant::now(), service.session_idle_ttl());
         let Some(stored) = sessions
             .get(session_id)
-            .filter(|session| session.provider == *provider)
+            .filter(|session| session.provider == provider)
         else {
             return write_http(stream, 404, &[], b"");
         };
@@ -939,7 +1008,7 @@ fn dispatch_authenticated(
         reap_idle_sessions(&mut sessions, Instant::now(), service.session_idle_ttl());
         let Some(stored) = sessions
             .get_mut(&id)
-            .filter(|session| session.provider == *provider)
+            .filter(|session| session.provider == provider)
         else {
             return write_http(stream, 404, &[], b"");
         };
@@ -1446,6 +1515,7 @@ fn parse_reply_head(head: &[u8]) -> Option<(u16, ReplyHeaders, usize)> {
 /// refreshed before each read so a trickling peer still expires on the
 /// same deadline; `None` leaves the wait to the caller's own semantics.
 /// `None` out is a dead transport or an unreadable answer.
+#[cfg(test)]
 pub(crate) fn control_exchange(
     port: u16,
     request: &str,
@@ -1511,7 +1581,7 @@ fn service_generation_proof_on(
         // Only a refusal conclusively answers for the port: nothing
         // listens there. A connect that timed out — or one the local
         // socket could not even attempt — resolves nothing: the peer
-        // may still hold the lease and serve behind a transient fault,
+        // may still own the port and serve behind a transient fault,
         // so a failed connect is never evidence the peer left.
         Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => {
             return PeerProof::Absent;
@@ -1548,186 +1618,6 @@ fn service_generation_proof_on(
         ReplyRead::Reply(_) => PeerProof::Absent,
         _ => PeerProof::Unanswered,
     }
-}
-
-/// Prove the endpoint still belongs to the generation this discovery names,
-/// before any Bearer, caller context or MCP payload crosses. A substituted
-/// listener holding only the abandoned port cannot answer a fresh
-/// challenge; a crashed generation's port is simply closed. Both fail here
-/// rather than after confidential material already left — and a listener
-/// that accepts but never answers fails on the proof's own bound rather
-/// than suspending the caller inside the exchange.
-pub(crate) fn prove_service_generation(endpoint: &str, peer_key: &str) -> bool {
-    matches!(
-        service_generation_proof(endpoint, peer_key),
-        PeerProof::Proven
-    )
-}
-
-/// The contract a loopback endpoint answers with, for classifying a
-/// discovery document this binary cannot admit.
-#[derive(PartialEq, Eq)]
-pub(crate) enum EndpointContract {
-    /// Nothing listens on the named port — the document's publisher is
-    /// gone and the document is a stale leftover.
-    Dead,
-    /// The live endpoint owns the rejected document, proven through the
-    /// document's own material: the endpoint answered a fresh challenge
-    /// HMACed with exactly the peer key the document publishes, which
-    /// only the document's publisher holds.
-    Owned,
-    /// The endpoint answers the pre-proof admission signature — a
-    /// boundary that can never prove it published the document — so no
-    /// credential may cross to it. Reported apart so the caller can
-    /// answer the operator with an actionable unverified-peer direction;
-    /// no credential crossed to reach it.
-    UnverifiedPeer,
-    /// The probe could not tie the live endpoint to the rejected
-    /// document: no answer, an answer no contract this binary knows, or
-    /// a well-formed proof for a different key — a compatible holder
-    /// already serving whose own publication is still coming.
-    /// Indeterminate is never a verdict.
-    Indeterminate,
-}
-
-/// What the state root can prove about the service lease holder —
-/// evidence the probed listener cannot influence. The holder declares
-/// its own generation and endpoint in the record file under the
-/// maintenance marker, so a record read under the marker belongs to a
-/// lease a live writer still holds — never proven to be the slot's
-/// current owner, since a departed hold lingers past the handoff.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum HolderEvidence {
-    /// The lease is held under a record naming another generation — or
-    /// a claim still starting: a successor's pre-publication window,
-    /// where the document is a stale leftover.
-    Other,
-    /// The lease is held with no record at all — a generation that
-    /// predates holder records. Nothing binds it to the endpoint, so no
-    /// credential may cross; the peer is reported unverified instead.
-    Unknown,
-    /// The service lease is not held.
-    Free,
-    /// No verified answer at all: a lock or marker error — anything
-    /// that is not proven contention — left the holder undetermined.
-    /// Inconclusive is never evidence and lands no verdict.
-    Inconclusive,
-}
-
-/// Classify the endpoint an inadmissible discovery document names
-/// against the document's own material. `peer_key` is the document's
-/// published key when it carries one: a challenge answered with a proof
-/// verified against it ties the live endpoint to the document — and a
-/// keyed document accepts no lesser evidence, because its publisher is
-/// a proof-generation boundary that would have answered the challenge.
-/// `holder` is ownership evidence independent of anything the probed
-/// listener says — the OS service lease and the holder record in
-/// lifecycle: lease contention alone proves nothing about who holds it —
-/// a successor claiming the slot before publishing, or a bounded
-/// cleanup — and a port an exited generation abandoned to a squatter
-/// answers just as well, so `Owned` requires the proof *and* a state
-/// root that does not name another holder. No credential ever crosses:
-/// a document too old to carry a key can only be tied by asking the
-/// endpoint to discriminate its caller bearer, and a bearer sent on a
-/// fresh socket can land on a replacement listener that took the port
-/// in the gap — so a boundary that cannot prove itself gets the
-/// credential-free `UnverifiedPeer` verdict, never the credential.
-/// Everything else the probe cannot tie — an unanswered or inconclusive
-/// reply, a proof for another generation's key, a holder the record
-/// assigns elsewhere — is `Indeterminate`, so a squatter can never mint
-/// an upgrade verdict.
-pub(crate) fn endpoint_contract(
-    endpoint: &str,
-    peer_key: Option<&str>,
-    holder: &dyn Fn() -> HolderEvidence,
-) -> EndpointContract {
-    let Some(port) = control_port(endpoint) else {
-        return EndpointContract::Indeterminate;
-    };
-    let mut connection = match BareConnection::connect(port, PEER_PROOF_TIMEOUT) {
-        Ok(connection) => connection,
-        // A refused connect is the only conclusive "nobody listens": a
-        // connect that timed out or could not be attempted proves
-        // nothing about the endpoint, so it cannot mint the
-        // publisher-gone verdict either.
-        Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => {
-            return EndpointContract::Dead;
-        }
-        Err(_) => return EndpointContract::Indeterminate,
-    };
-    let challenge = uuid::Uuid::new_v4().simple().to_string();
-    let request = format!(
-        "GET /control/peer HTTP/1.1\r\nhost: 127.0.0.1:{port}\r\nx-flr-peer-challenge: {challenge}\r\nconnection: close\r\n\r\n"
-    );
-    if connection
-        .send(request.as_bytes(), Some(PEER_PROOF_TIMEOUT))
-        .is_err()
-    {
-        return EndpointContract::Indeterminate;
-    }
-    let ReplyRead::Reply(reply) = connection.reply(
-        Some(Instant::now() + PEER_PROOF_TIMEOUT),
-        None,
-        MAX_HTTP_HEADER_BYTES,
-    ) else {
-        return EndpointContract::Indeterminate;
-    };
-    let keyed = peer_key.filter(|key| lowercase_hex(key, 64));
-    match reply.status {
-        // This contract's proof shape. Verified against the document's
-        // own key the endpoint is the publisher; every other outcome —
-        // a proof for another generation's key, a malformed body, or no
-        // usable key in the document — leaves the document unowned.
-        200 => {
-            let owned = std::str::from_utf8(reply.body.trim_ascii())
-                .ok()
-                .filter(|proof| lowercase_hex(proof, 64))
-                .zip(keyed)
-                .is_some_and(|(proof, peer_key)| {
-                    constant_time_eq(proof, &peer_proof(peer_key, &challenge))
-                });
-            if owned && matches!(holder(), HolderEvidence::Unknown) {
-                EndpointContract::Owned
-            } else {
-                EndpointContract::Indeterminate
-            }
-        }
-        // A keyed document's publisher is a proof-generation boundary:
-        // it would have answered the challenge, so whatever else this
-        // endpoint replied cannot own the document.
-        _ if keyed.is_some() => EndpointContract::Indeterminate,
-        // The pre-proof contract has no challenge to answer: every path
-        // reaches its bearer gate only after the exact-Host gate, so the
-        // challenge earns a 401 while a wrong-Host request earns a 400.
-        // That ordered pair says the endpoint is a compatible boundary —
-        // never that it published this document, and a boundary of that
-        // generation can never prove that it did: a document credential
-        // sent on a fresh socket could land on a replacement listener
-        // that took the port between the lease check and the connect,
-        // so nothing confidential crosses — the peer is reported
-        // unverified instead. A held lease the record assigns elsewhere
-        // — or one still claiming — is a successor's window,
-        // indeterminate.
-        401 => match holder() {
-            HolderEvidence::Unknown if foreign_host_gate(port) => EndpointContract::UnverifiedPeer,
-            _ => EndpointContract::Indeterminate,
-        },
-        _ => EndpointContract::Indeterminate,
-    }
-}
-
-/// The Host-gate arm of the pre-proof admission signature: a request
-/// whose Host is not the endpoint's own numeric loopback must be
-/// refused before the bearer check with a 400. Paired with the 401 a
-/// correct-Host request earns, it identifies a live boundary that
-/// predates the peer proof — a generic listener answering 401 to
-/// everything fails this arm.
-fn foreign_host_gate(port: u16) -> bool {
-    let request = format!(
-        "GET /control/peer HTTP/1.1\r\nhost: 127.0.0.2:{port}\r\nconnection: close\r\n\r\n"
-    );
-    control_exchange(port, &request, Some(PEER_PROOF_TIMEOUT))
-        .is_some_and(|(status, _)| status == 400)
 }
 
 fn constant_time_eq(left: &str, right: &str) -> bool {
@@ -1815,7 +1705,7 @@ pub(crate) enum BoundControl {
     Answered(u16),
     /// No verdict worth trusting — an unproven peer, a dead transport or
     /// an unreadable answer; the caller resolves it through the same
-    /// lease/stale rules as any transient refusal.
+    /// generation-proof/stale-publication rules as any transient refusal.
     Failed,
     /// The generation was definitively lost while its answer was still
     /// pending — the watch ended a wait the peer was entitled to keep.
@@ -1846,11 +1736,13 @@ pub(crate) fn bound_control_stop(
         ProvenChannel::Closed => return BoundControl::PeerUpgrade,
         ProvenChannel::Unproven => return BoundControl::Failed,
     };
-    let request = format!(
+    let mut request = Zeroizing::new(format!(
         "POST /control/stop HTTP/1.1\r\nhost: 127.0.0.1:{port}\r\nauthorization: Bearer {}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
         document.control_token
-    );
-    if connection.send(request.as_bytes(), None).is_err() {
+    ));
+    let sent = connection.send(request.as_bytes(), None);
+    request.zeroize();
+    if sent.is_err() {
         return BoundControl::Failed;
     }
     match connection.reply(None, Some(lost), MAX_HTTP_HEADER_BYTES) {
@@ -1864,8 +1756,8 @@ pub(crate) fn bound_control_stop(
 /// the state root, so it belongs to the service that owns that state — never
 /// to a reader.
 fn discovery_path() -> Result<PathBuf> {
-    let root = private_state::state_root()?;
-    private_state::ensure_private_dir(&root)?;
+    let root = state::state_root()?;
+    state::ensure_private_dir(&root)?;
     Ok(root.join("discovery.json"))
 }
 
@@ -1874,7 +1766,7 @@ fn discovery_path() -> Result<PathBuf> {
 /// yet. A refused connector must be able to report why without leaving the
 /// directories it was refused before creating.
 pub(crate) fn discovery_path_read_only() -> Result<PathBuf> {
-    Ok(private_state::state_root_read_only()?.join("discovery.json"))
+    Ok(state::state_root_read_only()?.join("discovery.json"))
 }
 
 fn write_discovery(path: &Path, document: &DiscoveryDocument) -> Result<()> {
@@ -1886,13 +1778,15 @@ fn write_discovery(path: &Path, document: &DiscoveryDocument) -> Result<()> {
     if !valid_discovery_document(document) {
         return Err(anyhow!("flr_discovery_invalid"));
     }
-    let text = serde_json::to_string(document)?;
-    private_state::atomic_write_private_text_bounded(path, &text, 16 * 1024)
+    let text = Zeroizing::new(serde_json::to_string(document)?);
+    state::atomic_write_private_text_bounded(path, &text, 16 * 1024)
 }
 
 pub(crate) fn read_discovery(path: &Path) -> Result<DiscoveryDocument> {
-    let text = private_state::read_existing_private_text_bounded(path, 16 * 1024)?
-        .ok_or_else(|| anyhow!("flr_discovery_unavailable"))?;
+    let text = Zeroizing::new(
+        state::read_existing_private_text_bounded(path, 16 * 1024)?
+            .ok_or_else(|| anyhow!("flr_discovery_unavailable"))?,
+    );
     let document: DiscoveryDocument = serde_json::from_str(&text)?;
     if !valid_discovery_document(&document) {
         return Err(anyhow!("flr_discovery_invalid"));
@@ -1900,17 +1794,15 @@ pub(crate) fn read_discovery(path: &Path) -> Result<DiscoveryDocument> {
     Ok(document)
 }
 
-/// The generation's minted shape: the 32 lowercase hex digits a simple
-/// UUID produces. The holder record declares the same generation its
-/// writer publishes, so the same shape admits both.
+/// The generation is the credential lease's custody epoch: a canonical
+/// hyphenated UUID, exactly as `credential-lease` requires epochs to be.
 pub(crate) fn valid_generation(generation: &str) -> bool {
-    lowercase_hex(generation, 32)
+    uuid::Uuid::parse_str(generation).is_ok_and(|value| value.to_string() == generation)
 }
 
 /// The endpoint shape the service publishes — canonical numeric
 /// loopback: the decimal port carries no leading zeros, fits u16 and is
-/// never 0. The holder record declares the same endpoint its writer
-/// publishes, so the same shape admits both.
+/// never 0.
 pub(crate) fn valid_serving_endpoint(endpoint: &str) -> bool {
     endpoint
         .strip_prefix("http://127.0.0.1:")
@@ -1960,8 +1852,8 @@ fn lowercase_hex(value: &str, length: usize) -> bool {
             .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
 }
 
-fn cleanup_discovery_generation(path: &Path, generation: &str) {
-    let owned = private_state::read_existing_private_text_bounded(path, 16 * 1024)
+pub(crate) fn cleanup_discovery_generation(path: &Path, generation: &str) {
+    let owned = state::read_existing_private_text_bounded(path, 16 * 1024)
         .ok()
         .flatten()
         .and_then(|text| serde_json::from_str::<Value>(&text).ok())
@@ -2014,7 +1906,7 @@ pub fn published_callers() -> Vec<String> {
         .ok()
         .and_then(|path| read_discovery(&path).ok())
         .map(|document| {
-            let mut providers = document.tokens.into_keys().collect::<Vec<_>>();
+            let mut providers = document.tokens.keys().cloned().collect::<Vec<_>>();
             providers.sort();
             providers
         })
@@ -2030,17 +1922,17 @@ pub fn load_connector_discovery(
     // Membership is decided by the published capability set, not by a list of
     // known names compiled into this binary.
     let Some(token) = document.tokens.get(provider).cloned() else {
-        let mut supported = document.tokens.into_keys().collect::<Vec<_>>();
+        let mut supported = document.tokens.keys().cloned().collect::<Vec<_>>();
         supported.sort();
         return Err(ConnectorDiscoveryError::CallerNotSupported(supported));
     };
     Ok(ConnectorDiscovery {
-        endpoint: document.endpoint,
+        endpoint: document.endpoint.clone(),
         bearer_token: token,
-        context_headers: document.context_headers,
-        effect_tools: document.effect_tools,
-        control_tools: document.control_tools,
-        peer_key: document.peer_key,
+        context_headers: document.context_headers.clone(),
+        effect_tools: document.effect_tools.clone(),
+        control_tools: document.control_tools.clone(),
+        peer_key: document.peer_key.clone(),
     })
 }
 
@@ -2155,13 +2047,20 @@ fn exchange(
     }
     set_request_header(&mut headers, "content-length", body.len().to_string());
     set_request_header(&mut headers, "connection", "close".to_owned());
-    let mut request = "POST /mcp HTTP/1.1\r\n".to_owned().into_bytes();
+    let mut request = Zeroizing::new("POST /mcp HTTP/1.1\r\n".to_owned().into_bytes());
     for (name, value) in &headers {
         request.extend_from_slice(format!("{name}: {value}\r\n").as_bytes());
     }
     request.extend_from_slice(b"\r\n");
     request.extend_from_slice(body);
-    if connection.send(&request, deadline.write).is_err() {
+    let sent = connection.send(&request, deadline.write);
+    request.zeroize();
+    for (name, value) in &mut headers {
+        if name == "authorization" {
+            value.zeroize();
+        }
+    }
+    if sent.is_err() {
         return Err(ExchangeFailure::Transport);
     }
     match connection.reply(
@@ -2451,8 +2350,8 @@ mod tests {
         fixture_service_with_context(handler, Vec::new())
     }
 
-    /// `fixture_service_with_context` decomposed, so a test can drive
-    /// `HttpService::start_declared` itself.
+    /// `fixture_service_with_context` decomposed into the dispatcher and
+    /// definition a transport test assembles directly.
     fn fixture_parts(handler: InProcessBackend) -> (Dispatcher, McpServerDefinition) {
         let dispatcher = Dispatcher::from_registrations(vec![
             Registration::new(
@@ -2504,7 +2403,7 @@ mod tests {
             std::env::temp_dir().join(format!("flr-{name}-{}", uuid::Uuid::new_v4().simple()));
         fs::create_dir_all(&root).unwrap();
         let root = root.canonicalize().unwrap();
-        crate::private_state::set_state_root_override(root.clone());
+        crate::state::set_state_root_override(root.clone());
         root
     }
 
@@ -2564,7 +2463,7 @@ mod tests {
         // A handshake the engine refuses is answered 200 with the JSON-RPC
         // error and frees the slot it minted: retrying bad handshakes can
         // never exhaust the bounded table.
-        let _serial = crate::private_state::STATE_ROOT_TEST_LOCK
+        let _serial = crate::state::STATE_ROOT_TEST_LOCK
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         let root = fixture_root("init-slot");
@@ -2593,7 +2492,7 @@ mod tests {
         assert!(session.is_some(), "a valid initialize must still mint");
 
         drop(service);
-        crate::private_state::clear_state_root_override();
+        crate::state::clear_state_root_override();
         fs::remove_dir_all(&root).unwrap();
     }
 
@@ -2602,7 +2501,7 @@ mod tests {
     /// answer is still owed.
     #[test]
     fn an_in_flight_call_pins_its_session_against_the_reaper() {
-        let _serial = crate::private_state::STATE_ROOT_TEST_LOCK
+        let _serial = crate::state::STATE_ROOT_TEST_LOCK
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         let root = fixture_root("in-flight");
@@ -2676,7 +2575,7 @@ mod tests {
         assert_eq!(status, 404, "an idle unpinned session is reaped");
 
         drop(service);
-        crate::private_state::clear_state_root_override();
+        crate::state::clear_state_root_override();
         fs::remove_dir_all(&root).unwrap();
     }
 
@@ -2736,7 +2635,7 @@ mod tests {
             control_token: "c".repeat(64),
             schema_version: DISCOVERY_SCHEMA.to_owned(),
             endpoint: "http://127.0.0.1:34567/mcp".to_owned(),
-            generation: "a".repeat(32),
+            generation: "00000000-0000-4000-8000-0000000000aa".to_owned(),
             tokens: HashMap::from([
                 ("antigravity".to_owned(), "b".repeat(64)),
                 ("claude-code".to_owned(), "a".repeat(64)),
@@ -2794,7 +2693,7 @@ mod tests {
             control_token: "c".repeat(64),
             schema_version: DISCOVERY_SCHEMA.to_owned(),
             endpoint: "http://127.0.0.1:34567/mcp".to_owned(),
-            generation: "a".repeat(32),
+            generation: "00000000-0000-4000-8000-0000000000aa".to_owned(),
             tokens: HashMap::from([("some-new-caller".to_owned(), "b".repeat(64))]),
             context_headers: Vec::new(),
             effect_tools: Vec::new(),
@@ -2813,10 +2712,10 @@ mod tests {
     /// A registration set can validly declare more control tools than the
     /// reader admits: the writer must refuse to publish that document —
     /// otherwise the live service would strand itself behind discovery its
-    /// own connectors reject while still holding the generation lease.
+    /// own connectors reject while still holding the generation endpoint.
     #[test]
     fn startup_refuses_discovery_its_own_readers_would_reject() {
-        let _serial = crate::private_state::STATE_ROOT_TEST_LOCK
+        let _serial = crate::state::STATE_ROOT_TEST_LOCK
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         let root = fixture_root("discovery-limit");
@@ -2857,76 +2756,7 @@ mod tests {
             "nothing was published for readers to reject"
         );
 
-        crate::private_state::clear_state_root_override();
-        fs::remove_dir_all(&root).unwrap();
-    }
-
-    /// `start_declared` completes the caller's declaration inside the
-    /// startup window: the endpoint exists — the listener is bound and
-    /// the generation drawn — but discovery is not yet written and the
-    /// accept loop has not started, so the declaration cannot race a
-    /// publication or an answer. A declaration that fails surfaces as a
-    /// startup failure: nothing publishes, nothing serves.
-    #[test]
-    fn a_holder_declaration_lands_before_publication() {
-        let _serial = crate::private_state::STATE_ROOT_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        let root = fixture_root("declared-start");
-        let declared = Arc::new(Mutex::new(Vec::new()));
-        let service = {
-            let (dispatcher, definition) =
-                fixture_parts(InProcessBackend::new(|_| Ok(serde_json::json!({}))));
-            let declared = Arc::clone(&declared);
-            let discovery = root.join("discovery.json");
-            HttpService::start_declared(
-                dispatcher,
-                definition,
-                Vec::new(),
-                move |generation, endpoint| {
-                    assert!(
-                        !discovery.exists(),
-                        "the declaration completes before discovery publishes"
-                    );
-                    declared
-                        .lock()
-                        .expect("declared")
-                        .push((generation.to_owned(), endpoint.to_owned()));
-                    Ok(())
-                },
-            )
-            .expect("the service starts once its declaration lands")
-        };
-        let declared = declared.lock().expect("declared");
-        assert_eq!(declared.len(), 1, "the declaration ran exactly once");
-        assert_eq!(declared[0].0, service.generation);
-        assert_eq!(declared[0].1, service.endpoint());
-        drop(declared);
-        assert!(
-            root.join("discovery.json").exists(),
-            "publication follows the completed declaration"
-        );
-        drop(service);
-        assert!(
-            !root.join("discovery.json").exists(),
-            "the dropped service's document is gone before the failure case runs"
-        );
-
-        let (dispatcher, definition) =
-            fixture_parts(InProcessBackend::new(|_| Ok(serde_json::json!({}))));
-        assert!(
-            HttpService::start_declared(dispatcher, definition, Vec::new(), |_, _| {
-                Err(anyhow!("declaration refused"))
-            })
-            .is_err(),
-            "a refused declaration is a startup failure, not a published service"
-        );
-        assert!(
-            !root.join("discovery.json").exists(),
-            "nothing published for a declaration that failed"
-        );
-
-        crate::private_state::clear_state_root_override();
+        crate::state::clear_state_root_override();
         fs::remove_dir_all(&root).unwrap();
     }
 
@@ -2935,7 +2765,7 @@ mod tests {
     /// and the follow-up's answer still closes it.
     #[test]
     fn a_proven_connection_carries_one_follow_up() {
-        let _serial = crate::private_state::STATE_ROOT_TEST_LOCK
+        let _serial = crate::state::STATE_ROOT_TEST_LOCK
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         let root = fixture_root("keep-alive");
@@ -2990,7 +2820,7 @@ mod tests {
         assert_eq!(health.header("connection"), Some("close"));
 
         drop(service);
-        crate::private_state::clear_state_root_override();
+        crate::state::clear_state_root_override();
         fs::remove_dir_all(&root).unwrap();
     }
 
@@ -3083,7 +2913,7 @@ mod tests {
     /// different revision leaves the session alone.
     #[test]
     fn session_close_speaks_the_sessions_revision() {
-        let _serial = crate::private_state::STATE_ROOT_TEST_LOCK
+        let _serial = crate::state::STATE_ROOT_TEST_LOCK
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         let root = fixture_root("session-close");
@@ -3114,7 +2944,7 @@ mod tests {
         );
 
         drop(service);
-        crate::private_state::clear_state_root_override();
+        crate::state::clear_state_root_override();
         fs::remove_dir_all(&root).unwrap();
     }
 
@@ -3182,7 +3012,7 @@ mod tests {
         let document = DiscoveryDocument {
             schema_version: "fixture".to_owned(),
             endpoint: discovery.endpoint.clone(),
-            generation: "g".repeat(32),
+            generation: "00000000-0000-4000-8000-0000000000bb".to_owned(),
             tokens: HashMap::new(),
             control_token: "t".repeat(64),
             context_headers: Vec::new(),
@@ -3243,7 +3073,7 @@ mod tests {
     /// backend reads the mapped attribute off the session's caller scope.
     #[test]
     fn a_context_field_naming_accept_replaces_the_default() {
-        let _serial = crate::private_state::STATE_ROOT_TEST_LOCK
+        let _serial = crate::state::STATE_ROOT_TEST_LOCK
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         let root = fixture_root("context-accept");
@@ -3293,7 +3123,7 @@ mod tests {
 
         unsafe { std::env::remove_var("FLR_FIXTURE_ACCEPT") };
         drop(service);
-        crate::private_state::clear_state_root_override();
+        crate::state::clear_state_root_override();
         fs::remove_dir_all(&root).unwrap();
     }
 

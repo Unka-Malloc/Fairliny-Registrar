@@ -112,7 +112,7 @@ fn run(args: &[String]) -> Result<(), ()> {
         report(rejection.describe(&published_callers()));
     })?;
     if let Some(home) = home {
-        crate::private_state::set_state_root_override(home);
+        crate::state::set_state_root_override(home);
     }
     let provider = match caller_provider(caller_args, env::var(CALLER_ENV).ok()) {
         Ok(provider) => provider,
@@ -1082,13 +1082,13 @@ mod tests {
     /// clearly not executed and never resent.
     #[test]
     fn a_reaped_session_heals_and_refused_effect_calls_report_not_executed() {
-        let _serial = crate::private_state::STATE_ROOT_TEST_LOCK
+        let _serial = crate::state::STATE_ROOT_TEST_LOCK
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         let root = std::env::temp_dir().join(format!("flr-heal-{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(&root).unwrap();
         let root = root.canonicalize().unwrap();
-        crate::private_state::set_state_root_override(root.clone());
+        crate::state::set_state_root_override(root.clone());
         let calls = Arc::new(AtomicUsize::new(0));
         let (service, definition) = fixture_service(Arc::clone(&calls));
         let discovery = load_connector_discovery("fixture").unwrap();
@@ -1179,7 +1179,7 @@ mod tests {
         assert_ne!(rehealed, healed, "the dead session must still be replaced");
 
         drop(service);
-        crate::private_state::clear_state_root_override();
+        crate::state::clear_state_root_override();
         std::fs::remove_dir_all(&root).unwrap();
     }
 
@@ -1188,23 +1188,23 @@ mod tests {
     /// never resurrected by the frame after the failed read.
     #[test]
     fn a_failed_discovery_refresh_keeps_the_cache_dirty() {
-        let _serial = crate::private_state::STATE_ROOT_TEST_LOCK
+        let _serial = crate::state::STATE_ROOT_TEST_LOCK
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         let root =
             std::env::temp_dir().join(format!("flr-cache-{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(&root).unwrap();
         let root = root.canonicalize().unwrap();
-        crate::private_state::set_state_root_override(root.clone());
+        crate::state::set_state_root_override(root.clone());
         let calls = Arc::new(AtomicUsize::new(0));
         let (service, _definition) = fixture_service(Arc::clone(&calls));
         let discovery = load_connector_discovery("fixture").unwrap();
         let cache = DiscoveryCache::new("fixture", discovery);
         assert_eq!(
-            cache.get().ok().map(|snapshot| snapshot.endpoint),
+            cache.get().ok().map(|snapshot| snapshot.endpoint.clone()),
             load_connector_discovery("fixture")
                 .ok()
-                .map(|snapshot| snapshot.endpoint),
+                .map(|snapshot| snapshot.endpoint.clone()),
             "the clean snapshot serves the frame"
         );
 
@@ -1221,7 +1221,7 @@ mod tests {
             "the failed refresh must not restore the old snapshot"
         );
 
-        crate::private_state::clear_state_root_override();
+        crate::state::clear_state_root_override();
         std::fs::remove_dir_all(&root).unwrap();
     }
 }

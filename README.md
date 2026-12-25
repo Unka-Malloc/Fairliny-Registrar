@@ -71,8 +71,11 @@ flr connector --caller <provider>                 # stdio bridge for a caller
   check, `Origin` must be absent, bounded headers/connections/sessions.
 - Bearer tokens are per-caller, per-generation, never logged.
 - Discovery lives under the state root (`--home`, `FLR_HOME`, else the
-  platform user-data dir) with owner-only permissions, atomic writes and
-  OS-lease liveness cleanup of stale publications.
+  platform user-data dir) with owner-only permissions and atomic writes.
+  Caller, control and peer-proof credentials resolve through a process-bound
+  `credential-lease`; lease expiry or generation rotation closes the next
+  authenticated request, and stale publications are never trusted without a
+  fresh peer proof.
 - Tool input schemas are closed (`additionalProperties: false`, object
   schemas only) and validated before the call reaches a backend.
 - Sessions idle for an hour are reaped — never mid-request, since an
@@ -100,9 +103,9 @@ src/registry.rs        Registration/Registry/ToolSpec/CallerContext/Channel
 src/application.rs     Dispatcher = McpApplication over the Registry
 src/backend/           NativeBackend (pooled child) + InProcessBackend
 src/transport.rs       authenticated loopback HTTP + discovery + health
-src/private_state.rs   owner-only state root custody (Unix)
-src/windows_private_state.rs  Windows ACL policy (cfg-gated)
-src/lifecycle.rs       serve/service start|stop|status|reload, OS lease
+src/credentials.rs     credential-lease kinds, handoff intake and validation
+src/state.rs           owner-only state-root and discovery-file publication
+src/lifecycle.rs       serve/service start|stop|status|reload custody
 src/connector.rs       stdio→HTTP caller bridge
 src/config.rs          services.toml composition root
 src/bin/flr.rs        the binary

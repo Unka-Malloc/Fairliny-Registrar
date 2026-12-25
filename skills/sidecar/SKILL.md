@@ -36,8 +36,8 @@ flr service stop                            # withdraws discovery
 
 `status` is a real health probe — authenticated initialize plus the exact
 ordered union catalog — not just process liveness. A crashed service leaves
-stale discovery; `stop` recognizes the dead owner via the OS lease and
-withdraws it.
+stale discovery; `stop` requires a fresh generation proof and withdraws the
+publication only when the owner is conclusively absent.
 
 ## Wiring a caller
 

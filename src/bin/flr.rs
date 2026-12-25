@@ -10,13 +10,14 @@
 //! ```
 //!
 //! `serve` is the supervised entry: it checks the approved-payload consent,
-//! claims the OS lease under the state root, publishes per-caller bearer
+//! rebuilds its process-bound credential lease, publishes per-caller bearer
 //! discovery and serves the union catalog on numeric loopback. `service
-//! start` spawns that same entry detached. `connector` is the thin stdio
-//! bridge an MCP caller process runs. The state root resolves as `--home`,
-//! then `FLR_HOME`, then the platform user-data directory.
+//! start` spawns that same entry detached with a private credential handoff.
+//! `connector` is the thin stdio bridge an MCP caller process runs. The
+//! state root resolves as `--home`, then `FLR_HOME`, then the platform
+//! user-data directory.
 
-use fairliny_registrar::{connector, lifecycle, private_state};
+use fairliny_registrar::{connector, lifecycle, state};
 use std::env;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -62,7 +63,7 @@ fn parse_flags(args: &[String]) -> Result<Flags, ()> {
 
 fn install_home(home: Option<PathBuf>) {
     if let Some(home) = home {
-        private_state::set_state_root_override(home);
+        state::set_state_root_override(home);
     }
 }
 
